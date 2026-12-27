@@ -8,7 +8,8 @@ from typing import Literal, Optional, TypedDict
 
 import pytest
 
-from rlm_ig.schema import build
+from rlm_ig.models.scripted import Scripted
+from rlm_ig.schema import _hoist, build, to_schema, validate
 
 from helpers import block
 
@@ -92,9 +93,52 @@ def test_optional_nested_dataclass_may_be_null(solve):
 
 
 def test_a_failing_build_leaves_parsed_none_and_keeps_the_answer(solve):
-    result = solve([block("submit({'picky': {'n': -1}})")], schema=Holder)
+    # The model gets two chances to fix it; after that the schema-valid answer still counts.
+    model = Scripted([block("submit({'picky': {'n': -1}})")] * 3)
+    result = solve(model, schema=Holder)
     assert result.ok and result.answer == {"picky": {"n": -1}}
-    assert result.parsed is None
+    assert result.parsed is None and "Holder could not be built" in result.note
+    assert "cannot build Holder" in model.turns[1].last
+
+
+def test_a_failing_build_can_be_corrected(solve):
+    result = solve([block("submit({'picky': {'n': -1}})"), block("submit({'picky': {'n': 1}})")], schema=Holder)
+    assert result.parsed.picky.n == 1 and result.note is None
+
+
+def test_an_unknown_dataclass_key_is_sent_back_to_the_model(solve):
+    first = block("submit({'rows': [], 'extra': 1})")
+    model = Scripted([first, block("submit({'rows': []})")])
+    assert solve(model, schema=Order).parsed == Order([])
+    assert "unexpected key 'extra'" in model.turns[1].last
+
+
+@dataclasses.dataclass
+class Alert:
+    level: Severity
+
+
+def test_enum_fields_become_schema_choices(solve):
+    model = Scripted([block("submit({'level': 'nope'})"), block(f"submit({{'level': {list(Severity)[0].value!r}}})")])
+    result = solve(model, schema=Alert)
+    assert result.answer == {"level": list(Severity)[0].value} and "must be one of" in model.turns[1].last
+
+
+def test_models_with_nested_models_work_inside_containers():
+    pydantic = pytest.importorskip("pydantic")
+    color = pydantic.create_model("Color", name=(str, ...))
+    item = pydantic.create_model("Item", sku=(str, ...), color=(color, ...))
+    good, bad = {"sku": "a", "color": {"name": "red"}}, {"sku": "a", "color": {}}
+    for hint, wrap in ((list[item], lambda v: [v]), (item | None, lambda v: v), (dict[str, item], lambda v: {"k": v})):
+        schema = to_schema(hint)
+        assert validate(wrap(good), schema) == [] and validate(wrap(bad), schema) != []
+
+
+def test_two_nested_definitions_with_one_name_stay_apart():
+    a = {"$defs": {"X": {"type": "string"}}, "$ref": "#/$defs/X"}
+    b = {"$defs": {"X": {"type": "integer"}}, "$ref": "#/$defs/X"}
+    schema = _hoist({"type": "array", "prefixItems": [a, b]})
+    assert validate(["s", 1], schema) == [] and len(validate([1, "s"], schema)) == 2
 
 
 def test_typeddict_values_stay_dicts(solve):

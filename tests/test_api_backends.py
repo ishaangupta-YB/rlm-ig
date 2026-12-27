@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import email.utils
+import json
 import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -385,3 +390,182 @@ def test_command_model_errors(tmp_path):
     missing = CommandModel("x", "", {"command": ["no-such-program-xyz"]})
     with pytest.raises(rlm.ModelError, match="not found on PATH"):
         converse(missing, "hi")
+
+
+# ------------------------------------------------- misbehaving HTTP endpoints
+
+
+class RawServer:
+    """Answers each request with the next ``(status, headers, body)``, repeating the last."""
+
+    def __init__(self, *replies):
+        self.replies, self.count, outer = list(replies), 0, self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("content-length", 0)))
+                status, headers, body = outer.replies[min(outer.count, len(outer.replies) - 1)]
+                outer.count += 1
+                body = body if isinstance(body, bytes) else json.dumps(body).encode()
+                self.send_response(status)
+                for key, value in {"content-length": str(len(body)), **headers}.items():
+                    self.send_header(key, value)
+                self.end_headers()
+                self.wfile.write(body)
+
+            do_GET = do_POST
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._httpd.server_address[1]}/v1"
+
+    def __enter__(self):
+        threading.Thread(target=self._httpd.serve_forever, daemon=True).start()
+        return self
+
+    def __exit__(self, *exc):
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+
+def said(text, **choice):
+    return {"choices": [{"message": {"content": text}, "finish_reason": "stop", **choice}]}
+
+
+@pytest.fixture
+def no_waiting(monkeypatch):
+    waits = []
+    monkeypatch.setattr("rlm_ig.models.openai_compat.time.sleep", waits.append)
+    return waits
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        (200, {"content-length": "500"}, b'{"choices": ['),
+        (500, {"content-length": "500"}, b"oops"),
+        (200, {}, {"error": {"code": 502, "message": "upstream failed"}}),
+        (200, {}, said("", finish_reason="error")),
+        (200, {}, b"\n   \n"),
+    ],
+    ids=["cut off", "error cut off", "error in a 200", "failed choice", "blank"],
+)
+def test_transient_failures_of_any_shape_are_retried(first, no_waiting):
+    with RawServer(first, (200, {}, said("fine"))) as api:
+        (reply,) = converse(local(api), "hi")
+    assert reply.text == "fine" and api.count == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [[1], None, {"choices": [None]}, {"choices": []}, {"error": {"code": 400, "message": "bad model"}}],
+    ids=str,
+)
+def test_malformed_replies_are_model_errors(body, no_waiting):
+    with RawServer((200, {}, body)) as api:
+        with pytest.raises(rlm.ModelError):
+            converse(local(api, retries=1), "hi")
+
+
+def test_odd_but_usable_replies_are_accepted():
+    body = {**said([{"text": None}, {"text": "ok"}]), "usage": {"prompt_tokens": "10.5"}}
+    with RawServer((200, {}, body)) as api:
+        (reply,) = converse(local(api), "hi")
+    assert reply.text == "ok" and reply.usage.input_tokens == 10
+
+
+def test_a_reply_that_spent_its_limit_thinking_says_so():
+    with RawServer((200, {}, said(None, finish_reason="length"))) as api:
+        with pytest.raises(rlm.ModelError, match="raise max_tokens"):
+            converse(local(api), "hi")
+
+
+def test_missing_usage_is_estimated_so_limits_still_hold():
+    with RawServer((200, {}, said("x" * 400))) as api:
+        model = OpenAICompatible(
+            "local", "m", {"base_url": api.url, "api_key": "k"}, pricing={"m": {"input": 1.0, "output": 1.0}}
+        )
+        (reply,) = converse(model, "y" * 4000)
+    assert reply.usage.input_tokens > 500 and reply.usage.output_tokens > 50 and reply.usage.cost_usd > 0
+
+
+def test_retry_after_may_be_a_date():
+    from rlm_ig.models.openai_compat import _retry_after
+
+    assert 5 < _retry_after(email.utils.formatdate(time.time() + 10, usegmt=True)) <= 11
+    assert _retry_after("3") == 3 and _retry_after("soon") is None and _retry_after("nan") is None
+
+
+@pytest.mark.parametrize(
+    ("listed", "expected"),
+    [
+        ({"input": "0.0000003", "output": "0.0000012", "input_cache_read": "0.00000003"}, (0.3, 1.2, 0.03)),
+        ({"prompt": "0.000001", "completion": "0.000002"}, (1.0, 2.0, 0.1)),
+        ({"prompt": "0.3", "completion": "1.2"}, None),  # clearly not per token
+        (None, None),
+    ],
+)
+def test_a_gateway_price_list_makes_max_usd_enforceable(cfg, listed, expected):
+    with RawServer((200, {}, {"data": [{"id": "other"}, {"id": "vendor/m", "pricing": listed}]})) as api:
+        model = OpenAICompatible("gateway", "vendor/m", {"base_url": api.url, "api_key": "k"})
+        assert run_async(model.find_price()) is (expected is not None)
+        run_async(model.find_price())
+    assert api.count == 1
+    assert pricing.lookup("vendor/m", model.pricing) == (expected and pytest.approx(expected))
+
+
+def test_prices_for_dated_ids_and_long_prompts():
+    assert pricing.lookup("claude-haiku-4-5-20251001", None) == pricing.lookup("claude-haiku-4-5", None)
+    short = pricing.estimate("claude-haiku-5-5", None, fresh_input=100_000, output=0)
+    long = pricing.estimate("claude-haiku-5-5", None, fresh_input=100_001, output=0)
+    assert short == pytest.approx(0.01) and long == pytest.approx(0.05, rel=1e-3)
+    assert pricing.lookup("claude-opus-5-6", None) == (4.0, 20.0, 0.20)
+
+
+def test_missing_anthropic_credentials_are_explained(monkeypatch, tmp_path):
+    pytest.importorskip("anthropic")
+    from rlm_ig.models.anthropic_api import AnthropicAPI
+
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    for name in ("claude-haiku-5-5", "claude-opus-5-5"):  # without and with the fallback option
+        model = AnthropicAPI("anthropic", name, {"base_url": "http://127.0.0.1:9"})
+        with pytest.raises(rlm.ModelError, match="no usable Anthropic credentials"):
+            converse(model, "hi")
+
+
+def test_refused_and_runaway_anthropic_replies_are_billed():
+    with AnthropicServer(lambda body: {"text": "", "stop_reason": "refusal"}) as api:
+        with pytest.raises(rlm.ModelError) as info:
+            converse(claude(api), "hi")
+    assert info.value.usage.input_tokens > 0 and info.value.usage.cost_usd > 0
+    with AnthropicServer(lambda body: "start " + "<br>\n" * 4000) as api:
+        (reply,) = converse(claude(api), "hi")
+    assert reply.stop == "runaway" and reply.usage.input_tokens > 0 and reply.usage.cost_usd > 0
+
+
+def test_a_provider_setting_of_the_wrong_type_is_a_config_error(cfg):
+    for settings in ({"timeout": "slow"}, {"kind": "bogus"}, {"kind": 3}):
+        with pytest.raises(rlm.ConfigError, match="providers.openai"):
+            resolve("openai:x", cfg.replace(providers={"openai": settings}))
+
+
+def test_rate_limits_get_more_patience_than_other_errors(no_waiting):
+    busy, spent = (429, {}, {"error": {"message": "slow down"}}), (429, {}, {"error": {"message": "quota exceeded"}})
+    with RawServer(*[busy] * 9, (200, {}, said("fine"))) as api:
+        (reply,) = converse(local(api, retries=2), "hi")
+        assert reply.text == "fine" and api.count == 10
+    for replies, settings, calls in (
+        ([busy], {"retries": 2, "rate_limit_wait": 0}, 3),
+        ([busy], {"retries": 0}, 1),
+        ([spent], {"retries": 2}, 3),
+        ([(500, {}, {"error": {"message": "broken"}})], {"retries": 2}, 3),
+    ):
+        with RawServer(*replies) as api:
+            with pytest.raises(rlm.ModelError):
+                converse(local(api, **settings), "hi")
+            assert api.count == calls

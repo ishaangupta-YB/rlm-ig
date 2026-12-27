@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -77,7 +81,8 @@ def test_errors_become_tool_errors(spec):
         with pytest.raises(rlm.ToolError, match="calc_add"):
             await tools["calc_add"].fn(a=1)  # the server raises on the missing argument
 
-    with_hub({"calc": spec}, body)
+    # Over stdio the fake server never answers that last call, so do not wait the default minute.
+    with_hub({"calc": {**spec, "timeout": 3}}, body)
 
 
 def test_allowlist_limits_what_is_exposed(spec):
@@ -137,10 +142,10 @@ def test_connection_problems_name_the_server():
 
 def test_a_failing_server_does_not_leave_the_others_running():
     def running() -> int:
-        listing = subprocess.run(["ps", "-ewwo", "args"], capture_output=True, text=True).stdout
-        return sum(SERVER in line.split()[:3] for line in listing.splitlines())
-
-    before = running()
+        # Only children of this process: other test runs on the machine have servers too.
+        listing = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+        mine = [line.split()[1:4] for line in listing.splitlines()[1:] if line.split()[0] == str(os.getpid())]
+        return sum(SERVER in args for args in mine)
 
     async def body(tools):
         return tools
@@ -148,7 +153,7 @@ def test_a_failing_server_does_not_leave_the_others_running():
     with pytest.raises(rlm.ConfigError):
         with_hub({"good": dict(STDIO), "bad": {"command": "no-such-mcp-binary"}}, body)
     with_hub({"good": dict(STDIO)}, body)
-    assert running() == before
+    assert running() == 0
 
 
 def test_name_collisions_between_servers_are_rejected():
@@ -169,3 +174,193 @@ def test_mcp_tools_are_callable_from_the_repl(cfg):
     assert result.ok and result.answer == 42
     first = model.turns[0].first
     assert "def calc_add(*, a: int, b: int) -> Any" in first and "Add two integers." in first
+
+
+# ------------------------------------------------------- servers that misbehave
+
+ODD_SERVER = r"""
+import json, sys, time
+mode = sys.argv[1]
+tools = [
+    {"name": "get-item", "inputSchema": {"type": "object", "properties": {"user-id": {"type": "string"}, "class": {}}}},
+    {"name": "get_item"},
+    {"name": "big"},
+]
+def send(message):
+    print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+for line in sys.stdin:
+    message = json.loads(line)
+    method, number = message.get("method"), message.get("id")
+    if number is None:
+        continue
+    if method == "initialize":
+        if mode == "mute":
+            time.sleep(60)
+        send({"id": number, "result": ["odd"] if mode == "shape" else {"protocolVersion": "2025-06-18"}})
+    elif method == "tools/list":
+        page = {"tools": tools if not message["params"] else []}
+        if mode == "loop":
+            page["nextCursor"] = "again"
+        send({"id": number, "result": page})
+    elif message["params"]["name"] == "big":
+        print("x" * 3_000_000, flush=True)
+    else:
+        send({"id": ["not", "ours"], "result": {}})
+        name = message["params"]["name"]
+        send({"id": number, "result": {"content": [{"type": "text", "text": name + str(message["params"]["arguments"])}]}})
+        if mode == "deaf":
+            sys.stdout.close()
+            import os
+            os.close(1)
+            time.sleep(60)
+"""
+
+
+def odd(mode, **extra):
+    return {"command": sys.executable, "args": ["-c", ODD_SERVER, mode], **extra}
+
+
+def test_a_reply_that_is_too_long_fails_its_call_and_not_the_connection(monkeypatch):
+    monkeypatch.setattr("rlm_ig.tools.mcp._MAX_LINE", 2 * 1024 * 1024)
+
+    async def body(tools):
+        started = time.monotonic()
+        with pytest.raises(rlm.ToolError, match="larger than 2 MB"):
+            await tools["o_big"].fn()
+        assert time.monotonic() - started < 5
+        return await tools["o_get_item"].fn()
+
+    assert with_hub({"o": odd("plain", timeout=10)}, body) == "get-item{}"
+
+
+def test_calls_after_the_server_hung_up_fail_at_once():
+    async def body(tools):
+        await tools["o_get_item"].fn()
+        await asyncio.sleep(0.3)
+        started = time.monotonic()
+        with pytest.raises(rlm.ToolError, match="the server exited"):
+            await tools["o_get_item"].fn()
+        return time.monotonic() - started
+
+    assert with_hub({"o": odd("deaf", timeout=10)}, body) < 1
+
+
+def test_names_that_meet_on_one_server_and_arguments_that_are_not_python_names():
+    async def body(tools):
+        assert list(tools) == ["o_get_item", "o_get_item_2", "o_big"]
+        assert 'o_get_item(**{"user-id": ..., "class": ...})' in tools["o_get_item"].doc
+        return await tools["o_get_item"].fn(**{"user-id": "7"}), await tools["o_get_item_2"].fn()
+
+    assert with_hub({"o": odd("plain")}, body) == ("get-item{'user-id': '7'}", "get_item{}")
+
+
+def test_a_repeated_cursor_and_a_misshapen_greeting():
+    async def body(tools):
+        return len(tools)
+
+    assert with_hub({"o": odd("loop", timeout=10)}, body) == 3
+    with pytest.raises(rlm.ConfigError, match="'o' could not be initialised"):
+        with_hub({"o": odd("shape", timeout=10)}, lambda tools: None)
+
+
+def test_cancelling_the_connection_stops_every_server():
+    def children() -> int:
+        out = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+        mine = [line for line in out.splitlines()[1:] if line.split()[0] == str(os.getpid())]
+        return sum("not" in line and "ours" in line or SERVER in line for line in mine)
+
+    async def go():
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(connect({"good": dict(STDIO), "mute": odd("mute")}), 1.5)
+
+    run_async(go())
+    assert children() == 0
+
+
+class _Handler(BaseHTTPRequestHandler):
+    """A server that forgets its session once, and one tool whose stream never ends."""
+
+    def log_message(self, *args):
+        pass
+
+    def do_DELETE(self):
+        self.send_response(200)
+        self.end_headers()
+
+    def do_POST(self):
+        message = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        state, method = self.server.state, message["method"]
+        if method == "initialize":
+            state["session"] += 1
+        elif self.headers.get("mcp-session-id") != str(state["session"]):
+            state["refused"] += 1
+            self.send_response(404)
+            self.end_headers()
+            return
+        if "id" not in message:
+            self.send_response(202)
+            self.end_headers()
+            return
+        if method == "tools/call" and message["params"]["name"] == "stream":
+            self.send_response(200)
+            self.send_header("content-type", "text/event-stream")
+            self.end_headers()
+            try:
+                while True:
+                    self.wfile.write(b": still here\n\n")
+                    self.wfile.flush()
+                    time.sleep(0.1)
+            except OSError:
+                state["hung_up"] = True
+                return
+        result = {
+            "initialize": {"protocolVersion": "2025-06-18"},
+            "tools/list": {"tools": [{"name": "hello"}, {"name": "stream"}]},
+            "tools/call": {"content": [{"type": "text", "text": "hi"}]},
+        }[method]
+        data = json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}).encode()
+        self.send_response(200)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(data)))
+        if method == "initialize":
+            self.send_header("mcp-session-id", str(state["session"]))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@pytest.fixture
+def forgetful():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    server.daemon_threads = True
+    server.state = {"session": 0, "refused": 0, "hung_up": False}
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield server.state, {"url": f"http://127.0.0.1:{server.server_address[1]}/mcp", "timeout": 1}
+    server.shutdown()
+    server.server_close()
+
+
+def test_a_lost_http_session_is_renewed_once_for_all_calls(forgetful):
+    state, spec = forgetful
+
+    async def body(tools):
+        assert await tools["w_hello"].fn() == "hi"
+        state["session"] += 1  # as if the server had restarted
+        return await asyncio.gather(*(tools["w_hello"].fn() for _ in range(4)))
+
+    assert with_hub({"w": spec}, body) == ["hi"] * 4
+    assert state["session"] == 3 and state["refused"] >= 1
+
+
+def test_an_event_stream_that_never_ends_hits_the_time_limit(forgetful):
+    state, spec = forgetful
+
+    async def body(tools):
+        started = time.monotonic()
+        with pytest.raises(rlm.ToolError, match=r"no reply to tools/call within 1s"):
+            await tools["w_stream"].fn()
+        elapsed = time.monotonic() - started
+        await asyncio.sleep(0.6)
+        return elapsed
+
+    assert with_hub({"w": spec}, body) < 1.5
+    assert state["hung_up"]  # the thread that was reading has let go too

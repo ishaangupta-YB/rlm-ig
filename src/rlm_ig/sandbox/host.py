@@ -6,11 +6,14 @@ import asyncio
 import base64
 import contextlib
 import json
+import math
 import os
 import pickle
 import re
+import secrets
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -51,6 +54,13 @@ PASSTHROUGH_ENV = (
 
 CallHandler = Callable[[str, dict], Awaitable[dict]]
 
+#: seconds a cell gets to stop after it was interrupted, before the worker is killed
+GRACE = 5.0
+#: a worker that takes longer than this over a snapshot or a restore is stuck
+REQUEST_TIMEOUT = 600.0
+_WINDOWS = os.name == "nt"
+_NOTHING = object()  # no message arrived in time
+
 # `sandbox.preset = "docker[:IMAGE]"` (or podman) expands to the container
 # runtime followed by these flags and the image. No network, a read-only root
 # with a writable /tmp as the working directory, no capabilities, no privilege
@@ -74,12 +84,18 @@ PLAIN_IMAGE = "python:3.12-slim"
 # Docker ends each failed `docker run` with the first one.
 _BOILERPLATE = re.compile(r"^(Run '.*--help' for more information\.?|See '.*--help'\.?|Usage:.*)$")
 _IMAGE_NOT_FOUND = re.compile(r"unable to find image '([^']+)'", re.IGNORECASE)
+_NO_EXECUTABLE = re.compile(r"executable file .*not found")
 _DAEMON_DOWN = (
     "cannot connect to the docker daemon",
     "failed to connect to the docker api",
     "is the docker daemon running",
 )
-_IMAGE_MISSING = ("pull access denied", "manifest unknown", "failed to resolve reference")
+_IMAGE_MISSING = (
+    "pull access denied",
+    "manifest unknown",
+    "failed to resolve reference",
+    "requested access to the resource is denied",
+)
 
 
 def _stderr_summary(tail: str, *, keep: int = 3, width: int = 300) -> str:
@@ -90,22 +106,31 @@ def _stderr_summary(tail: str, *, keep: int = 3, width: int = 300) -> str:
     return " | ".join(line if len(line) <= width else line[: width - 1] + "…" for line in kept)
 
 
-def _startup_hint(tail: str) -> str:
-    """Advice for the common reasons a container launcher fails at once, or ``""``."""
+def _startup_hint(tail: str, runtime: str = "docker", image: str = "") -> str:
+    """Advice for the common reasons a container launcher fails at once, or ``""``.
+
+    ``runtime`` and ``image`` are what was started, as far as that is known.
+    """
     text = tail.lower()
     # Before the image rules: this message also says "not found".
-    if "executable file not found" in text:
+    if _NO_EXECUTABLE.search(text):
         return (
             "the image has no python3 on its PATH; use an image with Python 3, or set sandbox.python to its interpreter"
         )
     if any(marker in text for marker in _DAEMON_DOWN):
         return "Docker is not running; start Docker Desktop or the docker service, then check that `docker info` works"
+    if "cannot connect to podman" in text:
+        return "Podman is not running; run `podman machine start`, then check that `podman info` works"
+    if "did not resolve to an alias" in text:
+        full = "docker.io/" + ("" if "/" in image else "library/") + (image or "NAME")
+        return f"Podman does not know which registry a short image name belongs to; use the full name, such as {full}"
     found = _IMAGE_NOT_FOUND.search(tail)
     if found or any(marker in text for marker in _IMAGE_MISSING):
-        image = found.group(1) if found else "the image"
+        image = found.group(1) if found else image
+        pull = f"`{runtime} pull {image or 'IMAGE'}`"
         return (
-            f"{image} is not available locally or in its registry; pull it with `docker pull {image}`, "
-            "or choose another image with --sandbox docker:IMAGE"
+            f"{image or 'the image'} is not available locally or in its registry; pull it with {pull}, "
+            f"or choose another image with --sandbox {runtime}:IMAGE"
         )
     return ""
 
@@ -155,10 +180,23 @@ class SandboxOptions:
             return list(self.launcher)
         return expand_preset(self.preset) if self.preset else []
 
-    def command(self, source_len: int) -> list[str]:
+    def command(self, source_len: int, *, container: str | None = None) -> list[str]:
+        """The full command. ``container`` names the container a preset starts."""
         prefix = self.prefix()
+        if container:
+            prefix[2:2] = ["--name", container]
         python = self.python or ("python3" if prefix else sys.executable)
-        return [*prefix, python, "-u", "-c", BOOTSTRAP, str(source_len)]
+        # Our environment does not reach into a container, so ask for UTF-8 on the command line too.
+        utf8 = ["-X", "utf8"] if prefix and self.environment()["PYTHONUTF8"] == "1" else []
+        return [*prefix, python, "-u", *utf8, "-c", BOOTSTRAP, str(source_len)]
+
+    def runtime_and_image(self) -> tuple[str, str]:
+        """``("podman", "img")`` as far as it can be told, for messages."""
+        prefix = self.prefix()
+        runtime = Path(prefix[0]).stem if prefix else ""
+        if runtime not in CONTAINER_RUNTIMES:
+            return "docker", ""
+        return runtime, "" if self.launcher else prefix[-1]
 
     def environment(self) -> dict[str, str]:
         if self.inherit_env:
@@ -168,6 +206,7 @@ class SandboxOptions:
         env.update(self.env)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        env.setdefault("PYTHONUTF8", "1")  # so that open(path) reads UTF-8 whatever the locale
         return env
 
 
@@ -192,12 +231,8 @@ class CellResult:
 
 def encode(value: Any) -> dict:
     """Package a host value for the worker: JSON when lossless, else a pickle."""
-    try:
-        json.dumps(value, allow_nan=False)
-        if _is_plain(value):
-            return {"j": value}
-    except (TypeError, ValueError):
-        pass
+    if _is_plain(value):
+        return {"j": value}
     try:
         return {"p": base64.b64encode(pickle.dumps(value, protocol=4)).decode("ascii")}
     except Exception as exc:
@@ -205,8 +240,13 @@ def encode(value: Any) -> dict:
 
 
 def _is_plain(value: Any, depth: int = 0) -> bool:
-    if value is None or isinstance(value, (bool, int, float, str)):
+    """True when JSON carries ``value`` without loss."""
+    if value is None or isinstance(value, (bool, str)):
         return True
+    if isinstance(value, int):
+        return value.bit_length() < 14_000  # Python refuses to print or parse more than 4,300 digits
+    if isinstance(value, float):
+        return math.isfinite(value)
     if depth > 60:
         return False
     if isinstance(value, dict):
@@ -236,6 +276,18 @@ class Sandbox:
         self._stderr_task: asyncio.Task | None = None
         self._cwd: str | None = None
         self._own_cwd = False
+        self._container: str | None = None
+        #: called when a worker is replaced; returns a snapshot to start the new one from
+        self.on_restart: Callable[[], dict | None] | None = None
+        self._used = False  # the worker holds something that would be lost with it
+        self._lost = ""
+        self._ended = ""  # why there is no process, when that is known
+        self._recovered: dict | None = None
+        self._had_context = False  # `context` came from a restored snapshot, not from the caller
+        self._reader: asyncio.Task | None = None
+        self._calls: set[asyncio.Task] = set()
+        self._unanswered: set[int] = set()  # calls the worker still waits on
+        self._unfinished: int | None = None  # the cell that was running when `run` was cancelled
 
     # ------------------------------------------------------------------ life
 
@@ -254,6 +306,7 @@ class Sandbox:
             "helpers": helpers or [],
             "config": {"capture_limit": self.options.capture_limit, "memory_mb": self.options.memory_mb},
         }
+        self._used = False
         await self._spawn()
         return self.summary
 
@@ -266,7 +319,13 @@ class Sandbox:
             else:
                 self._cwd = tempfile.mkdtemp(prefix="rlm-")
                 self._own_cwd = True
-        cmd = opts.command(len(WORKER_SOURCE))
+        else:
+            Path(self._cwd).mkdir(parents=True, exist_ok=True)  # a cell may have deleted it
+        self._container = f"rlm-{secrets.token_hex(6)}" if opts.preset and not opts.launcher else None
+        cmd = opts.command(len(WORKER_SOURCE), container=self._container)
+        self._unanswered.clear()
+        self._unfinished = None
+        self._ended = ""
         try:
             self._proc = await asyncio.create_subprocess_exec(
                 *cmd,
@@ -293,7 +352,8 @@ class Sandbox:
             ready = await self._recv()
         if ready is None or ready.get("op") != "ready":
             detail = await self._death_note()
-            hint = _startup_hint(self._stderr_tail.decode("utf-8", "replace")) if self.options.prefix() else ""
+            tail = self._stderr_tail.decode("utf-8", "replace")
+            hint = _startup_hint(tail, *self.options.runtime_and_image()) if self.options.prefix() else ""
             hint_part = f". Hint: {hint}" if hint else ""
             raise SandboxError(f"sandbox failed to start: {detail}{hint_part}")
         self.summary = ready.get("summary", "")
@@ -303,22 +363,18 @@ class Sandbox:
         self.problems = list(ready.get("problems") or [])
 
     async def close(self) -> None:
-        proc, self._proc = self._proc, None
-        if proc is not None:
+        if self._container and self.alive:
+            # Hang up first: the worker exits by itself and its container goes with it.
+            proc = self._proc
             with contextlib.suppress(Exception):
-                if proc.returncode is None:
-                    self._kill(proc)
-                await asyncio.wait_for(proc.wait(), 5)
-            with contextlib.suppress(Exception):
-                proc._transport.close()  # type: ignore[attr-defined]
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            with contextlib.suppress(BaseException):
-                await self._stderr_task
-            self._stderr_task = None
-        if self._own_cwd and self._cwd:
-            shutil.rmtree(self._cwd, ignore_errors=True)
-            self._cwd = None
+                proc.stdin.close()  # type: ignore[union-attr]
+                await asyncio.wait_for(proc.wait(), 3)  # type: ignore[union-attr]
+        try:
+            await self._terminate()
+        finally:
+            if self._own_cwd and self._cwd:
+                shutil.rmtree(self._cwd, ignore_errors=True)
+                self._cwd = None
 
     @property
     def alive(self) -> bool:
@@ -329,119 +385,223 @@ class Sandbox:
     async def run(self, code: str, on_call: CallHandler | None = None) -> CellResult:
         """Execute one cell, serving any calls the code makes back to the host."""
         async with self._busy:
+            await self._settle()
             if not self.alive:
+                if self._used:
+                    return await self._crashed(await self._death_note(), ran=False)
                 await self._spawn()
+            self._used = True
             self._ids += 1
             cell_id = self._ids
             started = time.monotonic()
-            await self._send({"op": "exec", "id": cell_id, "code": code})
-            calls: set[asyncio.Task] = set()
-            active = 0
-            idle = 0.0
-            interrupted_at: float | None = None
-
-            async def serve(msg: dict) -> None:
-                nonlocal active
-                active += 1
-                try:
-                    if on_call is None:
-                        reply = {"ok": False, "etype": "SubcallError", "error": "no host is serving calls"}
-                    else:
-                        try:
-                            reply = await on_call(msg.get("kind", ""), msg)
-                        except asyncio.CancelledError:
-                            raise
-                        except Exception as exc:  # the handler is expected to catch its own errors
-                            reply = {"ok": False, "etype": type(exc).__name__, "error": str(exc)}
-                    reply = dict(reply, op="reply", id=msg.get("id"))
-                    with contextlib.suppress(Exception):
-                        await self._send(reply)
-                finally:
-                    active -= 1
-
-            reader = asyncio.ensure_future(self._recv())
             try:
-                while True:
-                    done, _ = await asyncio.wait({reader}, timeout=0.25)
-                    if not done:
-                        if interrupted_at is not None:
-                            if time.monotonic() - interrupted_at > 5:
-                                return await self._crashed("the cell ignored its time limit and the worker was killed")
-                        elif active == 0:
-                            idle += 0.25
-                            if idle >= self.options.cell_timeout:
-                                interrupted_at = time.monotonic()
-                                if not self._interrupt():
-                                    return await self._crashed(
-                                        f"the cell ran past {self.options.cell_timeout:g}s and the worker was killed"
-                                    )
-                        continue
-                    msg = reader.result()
-                    if msg is None:
-                        return await self._crashed(await self._death_note())
-                    op = msg.get("op")
-                    if op == "call":
-                        task = asyncio.ensure_future(serve(msg))
-                        calls.add(task)
-                        task.add_done_callback(calls.discard)
-                    elif op == "done" and msg.get("id") == cell_id:
-                        return CellResult(
-                            stdout=msg.get("stdout") or "",
-                            error=msg.get("error"),
-                            submitted=bool(msg.get("submitted")),
-                            value=msg.get("value"),
-                            seconds=time.monotonic() - started,
-                            interrupted=bool(msg.get("interrupted")),
-                        )
-                    elif op == "fault":
-                        return CellResult(
-                            error=f"sandbox fault: {msg.get('error')}", seconds=time.monotonic() - started
-                        )
-                    reader = asyncio.ensure_future(self._recv())
+                await self._send({"op": "exec", "id": cell_id, "code": code})
+            except SandboxError:
+                return await self._crashed(await self._death_note(), ran=False)
+            try:
+                result = await self._drive(cell_id, on_call, started)
+            except BaseException:
+                # Cancelled, most likely. Stop the cell too, or it would go on
+                # computing, or wait for ever on a call nobody serves any more.
+                self._unfinished = cell_id
+                if self.alive and not self._interrupt():
+                    self._kill(self._proc)  # type: ignore[arg-type]
+                raise
             finally:
-                if not reader.done():
-                    reader.cancel()
-                    with contextlib.suppress(BaseException):
-                        await reader
-                for task in list(calls):
-                    task.cancel()
-                if calls:
-                    await asyncio.gather(*calls, return_exceptions=True)
+                await self._cancel_calls()
+            await self._refuse_calls(
+                "the cell ended before this call finished; wait for calls in the cell they start in"
+            )
+            return result
 
-    async def _crashed(self, why: str) -> CellResult:
-        """Replace a dead or stuck worker and report the loss to the model."""
+    async def _drive(self, cell_id: int, on_call: CallHandler | None, started: float) -> CellResult:
+        """Follow a running cell to its end."""
+        limit = self.options.cell_timeout
+        active = 0  # calls being served; the cell's clock stands still meanwhile
+        computed = 0.0
+        mark = started
+        interrupted_at: float | None = None
+
+        def tick() -> None:
+            nonlocal computed, mark
+            now = time.monotonic()
+            if active == 0:
+                computed += now - mark
+            mark = now
+
+        async def serve(msg: dict) -> None:
+            nonlocal active
+            try:
+                if on_call is None:
+                    reply = {"ok": False, "etype": "SubcallError", "error": "no host is serving calls"}
+                else:
+                    try:
+                        reply = await on_call(msg.get("kind", ""), msg)
+                    except Exception as exc:  # the handler is expected to catch its own errors
+                        reply = {"ok": False, "etype": type(exc).__name__, "error": str(exc)}
+                with contextlib.suppress(Exception):
+                    await self._reply(msg.get("id"), reply)
+            finally:
+                tick()
+                active -= 1
+
+        while True:
+            msg = await self._next(0.25)
+            tick()
+            op = msg.get("op") if isinstance(msg, dict) else None
+            if op == "done" and msg.get("id") == cell_id:
+                return CellResult(
+                    stdout=msg.get("stdout") or "",
+                    error=msg.get("error"),
+                    submitted=bool(msg.get("submitted")),
+                    value=msg.get("value"),
+                    seconds=time.monotonic() - started,
+                    interrupted=bool(msg.get("interrupted")),
+                )
+            if op == "fault" and msg.get("id") == cell_id:
+                return CellResult(error=f"sandbox fault: {msg.get('error')}", seconds=time.monotonic() - started)
+            if msg is None:
+                return await self._crashed(await self._death_note())
+            # Checked on every message, not only on silence: a loop of quick
+            # calls is never silent.
+            if interrupted_at is not None:
+                if time.monotonic() - interrupted_at > GRACE:
+                    return await self._crashed("the cell ignored its time limit and the worker was killed")
+            elif computed >= limit:
+                interrupted_at = time.monotonic()
+                if not self._interrupt():
+                    return await self._crashed(f"the cell ran past {limit:g}s and the worker was killed")
+            if op == "call":
+                self._unanswered.add(msg.get("id"))
+                active += 1
+                task = asyncio.ensure_future(serve(msg))
+                self._calls.add(task)
+                task.add_done_callback(self._calls.discard)
+
+    async def _cancel_calls(self) -> None:
+        calls = list(self._calls)
+        for task in calls:
+            task.cancel()
+        if calls:
+            await asyncio.gather(*calls, return_exceptions=True)
+
+    async def _reply(self, call_id: Any, reply: dict) -> None:
+        self._unanswered.discard(call_id)
+        await self._send(dict(reply, op="reply", id=call_id))
+
+    async def _refuse_calls(self, why: str) -> None:
+        """Answer every open call with an error, so no thread in the worker waits for ever."""
+        for call_id in list(self._unanswered):
+            with contextlib.suppress(SandboxError):
+                await self._reply(call_id, {"ok": False, "etype": "SubcallError", "error": why})
+        self._unanswered.clear()
+
+    async def _settle(self) -> None:
+        """See off a cell whose `run` was cancelled, before the worker is used again."""
+        if self._unfinished is None:
+            return
+        deadline = time.monotonic() + GRACE
+        while self.alive and (left := deadline - time.monotonic()) > 0:
+            await self._refuse_calls("the run was cancelled")
+            msg = await self._next(left)
+            if msg is None or msg is _NOTHING:
+                break
+            if msg.get("op") == "call":
+                self._unanswered.add(msg.get("id"))
+            elif msg.get("op") in ("done", "fault") and msg.get("id") == self._unfinished:
+                self._unfinished = None
+                return
         await self._terminate()
-        note = (
-            f"The REPL process stopped ({why}). It was restarted: `context` is back, but every other variable is gone."
-        )
+        self._unfinished = None
+        self._ended = "a cancelled cell did not stop"
+
+    async def _crashed(self, why: str, *, ran: bool = True) -> CellResult:
+        """Replace a dead or stuck worker and report the loss to the model."""
+        await self._cancel_calls()
         try:
-            await self._spawn()
+            await self._restart()
+            note = f"The REPL process stopped ({why}). It was restarted: {self._aftermath()}"
         except SandboxError as exc:
             note = f"The REPL process stopped ({why}) and could not be restarted: {exc}"
+        if not ran:
+            note += " This cell was not run."
         return CellResult(error=note, restarted=True)
+
+    async def _restart(self) -> None:
+        """A fresh worker, holding whatever ``on_restart`` can give back."""
+        self._recovered = None
+        await self._terminate()
+        await self._spawn()
+        state = self.on_restart() if self.on_restart else None
+        if state and await self._exchange({"op": "restore", "state": state}, "restored") is not None:
+            self._recovered = state
+
+    def _aftermath(self) -> str:
+        if self._recovered is None:
+            if self._had_context and (self._init or {}).get("context") == {"j": None}:
+                return "every variable is gone, `context` included."
+            return "`context` is back, but every other variable is gone."
+        return "`context` and the variables saved with the session are back; anything newer is gone."
 
     # --------------------------------------------------------------- requests
 
-    async def _request(self, msg: dict, expect: str) -> dict:
-        async with self._busy:
-            if not self.alive:
-                await self._spawn()
-            self._ids += 1
-            msg = dict(msg, id=self._ids)
-            await self._send(msg)
-            while True:
-                reply = await self._recv()
-                if reply is None:
-                    raise SandboxError(f"sandbox died: {await self._death_note()}")
+    async def _exchange(self, msg: dict, expect: str) -> dict | None:
+        """Send one request and wait for its answer. None means the worker died."""
+        self._ids += 1
+        request_id = self._ids
+        deadline = time.monotonic() + REQUEST_TIMEOUT
+        try:
+            await self._send(dict(msg, id=request_id))
+        except SandboxError:
+            return None
+        while True:
+            reply = await self._next(max(0.0, deadline - time.monotonic()))
+            if reply is None:
+                return None
+            if reply is _NOTHING:
+                await self._terminate()
+                raise SandboxError(f"the sandbox did not answer within {REQUEST_TIMEOUT:g}s and was stopped")
+            if reply.get("op") == "call":  # from a thread that outlived its cell
+                self._unanswered.add(reply.get("id"))
+                await self._refuse_calls("no cell is running")
+            elif reply.get("id") == request_id:
                 if reply.get("op") == "fault":
                     raise SandboxError(f"sandbox fault: {reply.get('error')}")
-                if reply.get("op") == expect and reply.get("id") == self._ids:
+                if reply.get("op") == expect:
                     return reply
 
+    async def _request(self, msg: dict, expect: str, *, replace: bool = True) -> dict:
+        """Ask the worker something, replacing it first if it has died.
+
+        With ``replace=False`` a dead worker is an error: an answer from a new,
+        empty one would be wrong.
+        """
+        async with self._busy:
+            await self._settle()
+            for attempt in range(2):
+                reply = await self._exchange(msg, expect) if self.alive else None
+                if reply is not None:
+                    self._used = True
+                    return reply
+                why = await self._death_note()
+                if attempt or not replace:
+                    break
+                await self._restart()
+                if self._used:
+                    self._lost = f"The REPL process stopped ({why}). It was restarted: {self._aftermath()}"
+            raise SandboxError(f"sandbox died: {why}")
+
+    async def check(self) -> str:
+        """Make sure the worker is alive. Returns what was lost if it had to be replaced."""
+        self._lost = ""
+        await self._request({"op": "ping"}, "pong")
+        return self._lost
+
     async def set_context(self, context: Any) -> str:
+        blob = encode(context)
         if self._init is not None:
-            self._init["context"] = encode(context)
-        reply = await self._request({"op": "set_context", "context": encode(context)}, "context")
+            self._init["context"] = blob
+        reply = await self._request({"op": "set_context", "context": blob}, "context")
         self.summary = reply.get("summary", "")
         self.context_size = int(reply.get("size") or 0)
         return self.summary
@@ -457,9 +617,12 @@ class Sandbox:
         return (await self._request({"op": "inventory"}, "inventory")).get("rows") or []
 
     async def snapshot(self, max_bytes: int = 50_000_000) -> dict:
-        return (await self._request({"op": "snapshot", "max_bytes": max_bytes}, "snapshot")).get("state") or {}
+        return (await self._request({"op": "snapshot", "max_bytes": max_bytes}, "snapshot", replace=False)).get(
+            "state"
+        ) or {}
 
     async def restore(self, state: dict) -> dict:
+        self._had_context = "context" in (state.get("vars") or {})
         return (await self._request({"op": "restore", "state": state}, "restored")).get("failed") or {}
 
     # ------------------------------------------------------------------- wire
@@ -490,6 +653,20 @@ class Sandbox:
             return None
         return json.loads(data.decode("utf-8", "surrogatepass"))
 
+    async def _next(self, timeout: float) -> Any:
+        """The next message, None at the end of the stream, or ``_NOTHING`` after ``timeout``.
+
+        The read outlives a timeout or a cancelled caller. Cancelling it could
+        drop half a message, and the stream would never make sense again.
+        """
+        if self._reader is None:
+            self._reader = asyncio.ensure_future(self._recv())
+        done, _ = await asyncio.wait({self._reader}, timeout=timeout)
+        if not done:
+            return _NOTHING
+        reader, self._reader = self._reader, None
+        return reader.result()
+
     async def _drain_stderr(self, proc: asyncio.subprocess.Process) -> None:
         assert proc.stderr is not None
         with contextlib.suppress(Exception):
@@ -501,10 +678,12 @@ class Sandbox:
 
     async def _death_note(self) -> str:
         proc = self._proc
-        code = None
-        if proc is not None:
+        if proc is None:
+            return self._ended or "it was not running"
+        if proc.returncode is None:
             with contextlib.suppress(Exception):
-                code = await asyncio.wait_for(proc.wait(), 2)
+                await asyncio.wait_for(proc.wait(), 2)
+        code = proc.returncode
         if self._stderr_task is not None:
             # Let the drain reach end of file, but never wait long for it.
             # asyncio.wait, unlike wait_for, does not cancel the task on timeout.
@@ -532,19 +711,40 @@ class Sandbox:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
                 os.killpg(proc.pid, signal.SIGKILL)
                 return
+        if _WINDOWS:
+            # There are no process groups to signal. Killing only the worker
+            # would leave the programs its cells started running.
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, timeout=10)
         with contextlib.suppress(ProcessLookupError, OSError):
             proc.kill()
 
     async def _terminate(self) -> None:
+        """Stop the worker, whatever state it is in, and let go of everything tied to it."""
         proc, self._proc = self._proc, None
-        if proc is None:
-            return
-        if proc.returncode is None:
-            self._kill(proc)
+        container, self._container = self._container, None
+        stderr, self._stderr_task = self._stderr_task, None
+        reader, self._reader = self._reader, None
+        for task in (reader, stderr):
+            if task is not None:
+                task.cancel()
+        if proc is not None:
+            if proc.returncode is None:
+                self._kill(proc)
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(proc.wait(), 5)
+            with contextlib.suppress(Exception):
+                proc._transport.close()  # type: ignore[attr-defined]
+            if container and (proc.returncode is None or proc.returncode < 0):
+                await self._remove_container(container)
+        await asyncio.gather(*(t for t in (reader, stderr) if t is not None), return_exceptions=True)
+
+    async def _remove_container(self, name: str) -> None:
+        """Killing ``docker run`` leaves its container alone, and a busy worker may not notice the hang-up."""
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(proc.wait(), 5)
-        with contextlib.suppress(Exception):
-            proc._transport.close()  # type: ignore[attr-defined]
-        if self._stderr_task is not None:
-            self._stderr_task.cancel()
-            self._stderr_task = None
+            proc = await asyncio.create_subprocess_exec(
+                self.options.prefix()[0], "rm", "-f", name,
+                stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL,
+                env=self.options.environment(),
+            )  # fmt: skip
+            await asyncio.wait_for(proc.wait(), 15)

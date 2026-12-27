@@ -2,13 +2,14 @@
 
 Two jobs: turn a Python type into a schema (:func:`to_schema`), and check a
 value against a schema (:func:`validate`). The validator covers the subset of
-JSON Schema that typed Python and Pydantic actually emit; unknown keywords are
-ignored rather than rejected.
+JSON Schema that typed Python and Pydantic actually emit. Other keywords
+(``format``, ``if``, ``contains``, ...) are shown to the model but not checked.
 """
 
 from __future__ import annotations
 
 import collections.abc as cabc
+import contextlib
 import dataclasses
 import enum
 import json
@@ -42,17 +43,112 @@ def to_schema(spec: Any) -> dict | None:
     if spec is None:
         return None
     if isinstance(spec, dict):
+        check_schema(spec)
         return spec
     try:
-        return _from_hint(spec)
+        schema = _hoist(_from_hint(spec))
     except SchemaError:
         raise
     except Exception as exc:
         raise SchemaError(f"cannot build a JSON Schema from {spec!r}: {exc}") from exc
+    check_schema(schema)
+    return schema
+
+
+def _hoist(schema: dict) -> dict:
+    """Move ``$defs`` of embedded schemas to the root, where their ``$ref`` values look.
+
+    Pydantic emits a complete schema per model, so ``list[Model]`` holds one
+    below ``items``. A name used for two different definitions gets a suffix.
+    """
+    shared: dict[str, Any] = {}
+
+    def visit(node: Any, names: dict[str, str]) -> Any:
+        if isinstance(node, list):
+            return [visit(item, names) for item in node]
+        if not isinstance(node, dict):
+            return node
+        own = node.get("$defs")
+        if isinstance(own, dict):
+            names = dict(names)
+            for name, body in own.items():
+                new, n = name, 2
+                while new in originals and originals[new] != body:
+                    new, n = f"{name}_{n}", n + 1
+                originals[new] = body
+                names[name] = new
+            for name, body in own.items():
+                if names[name] not in shared:
+                    shared[names[name]] = {}
+                    shared[names[name]] = visit(body, names)
+        out = {}
+        for key, item in node.items():
+            if key == "$defs":
+                continue
+            if key == "$ref" and isinstance(item, str) and item.startswith("#/$defs/"):
+                out[key] = "#/$defs/" + names.get(item[8:], item[8:])
+            else:
+                out[key] = visit(item, names)
+        return out
+
+    originals: dict[str, Any] = {}
+    out = visit(schema, {})
+    return {**out, "$defs": shared} if shared else out
+
+
+_KEYED = ("properties", "patternProperties", "$defs", "definitions")
+_LISTED = ("allOf", "anyOf", "oneOf", "prefixItems")
+_NESTED = ("items", "additionalProperties", "not")
+
+
+def check_schema(schema: Any) -> None:
+    """Raise :class:`SchemaError` for a schema that could not be checked against.
+
+    Run before any model is paid: a pattern that does not compile or a
+    reference that leads nowhere would otherwise surface with the first answer.
+    """
+
+    def visit(node: Any, path: str) -> None:
+        if isinstance(node, bool) or node is None:
+            return
+        if not isinstance(node, dict):
+            raise SchemaError(f"schema {path}: expected an object, got {_kind(node)}")
+        kinds = node.get("type")
+        for kind in kinds if isinstance(kinds, list) else [kinds] if kinds is not None else []:
+            if not isinstance(kind, str) or kind not in _TYPE_CHECKS:
+                raise SchemaError(f"schema {path}: unknown type {kind!r}; use one of {', '.join(_TYPE_CHECKS)}")
+        for pattern in [node.get("pattern"), *(node.get("patternProperties") or {})]:
+            if pattern is not None:
+                try:
+                    re.compile(pattern)
+                except (re.error, TypeError) as exc:
+                    raise SchemaError(f"schema {path}: pattern {pattern!r} does not work in Python: {exc}") from None
+        seen = set()
+        target = node
+        while isinstance(target, dict) and "$ref" in target:
+            ref = target["$ref"]
+            if ref in seen:
+                raise SchemaError(f"schema {path}: $ref {ref!r} only refers to itself")
+            seen.add(ref)
+            target = _resolve(ref, schema)
+        for key in _KEYED:
+            for name, sub in (node.get(key) or {}).items():
+                visit(sub, f"{path}.{key}.{name}")
+        for key in _LISTED:
+            for i, sub in enumerate(node.get(key) or []):
+                visit(sub, f"{path}.{key}[{i}]")
+        for key in _NESTED:
+            if isinstance(node.get(key), dict):
+                visit(node[key], f"{path}.{key}")
+
+    try:
+        visit(schema, "$")
+    except (AttributeError, TypeError) as exc:
+        raise SchemaError(f"the schema is malformed: {exc}") from exc
 
 
 def _from_hint(hint: Any) -> dict:
-    if hint is Any:
+    if hint is Any or hint is object:
         return {}
     if hint in _PRIMITIVES:
         return dict(_PRIMITIVES[hint])
@@ -85,6 +181,8 @@ def _from_hint(hint: Any) -> dict:
         return {"anyOf": [_from_hint(a) for a in args]}
     if origin is typing.Annotated:
         return _from_hint(args[0])
+    if isinstance(hint, type) and issubclass(hint, enum.Enum):
+        return {"enum": [member.value for member in hint]}
     if dataclasses.is_dataclass(hint) and isinstance(hint, type):
         hints = typing.get_type_hints(hint)
         props, required = {}, []
@@ -92,7 +190,8 @@ def _from_hint(hint: Any) -> dict:
             props[f.name] = _from_hint(hints.get(f.name, Any))
             if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING:
                 required.append(f.name)
-        return {"type": "object", "properties": props, "required": required}
+        # `build` cannot accept other keys, so do not let the model submit any.
+        return {"type": "object", "properties": props, "required": required, "additionalProperties": False}
     if isinstance(hint, type) and issubclass(hint, dict) and hasattr(hint, "__annotations__"):  # TypedDict
         hints = typing.get_type_hints(hint)
         required = sorted(getattr(hint, "__required_keys__", hints.keys()))
@@ -220,7 +319,7 @@ def validate(value: Any, schema: dict | None, *, limit: int = 12) -> list[str]:
 
 
 def _resolve(ref: str, root: dict) -> dict:
-    if not ref.startswith("#"):
+    if not isinstance(ref, str) or not ref.startswith("#"):
         raise SchemaError(f"only local $ref values are supported, got {ref!r}")
     node: Any = root
     for part in ref[1:].strip("/").split("/"):
@@ -231,6 +330,17 @@ def _resolve(ref: str, root: dict) -> dict:
             raise SchemaError(f"$ref {ref!r} does not resolve")
         node = node[part]
     return node
+
+
+def _same(a: Any, b: Any) -> bool:
+    """JSON equality: Python thinks ``True == 1``, JSON does not."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return a is b
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b, strict=True))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_same(a[k], b[k]) for k in a)
+    return a == b
 
 
 def _matches(value: Any, schema: Any, root: dict) -> bool:
@@ -249,7 +359,6 @@ def _check(value: Any, schema: Any, root: dict, path: str, errors: list[str], li
         return
     if "$ref" in schema:
         _check(value, _resolve(schema["$ref"], root), root, path, errors, limit)
-        return
 
     kind = schema.get("type")
     if kind is not None:
@@ -257,9 +366,9 @@ def _check(value: Any, schema: Any, root: dict, path: str, errors: list[str], li
         if not any(_TYPE_CHECKS.get(k, lambda v: True)(value) for k in kinds):
             errors.append(f"{path}: expected {' or '.join(kinds)}, got {_kind(value)}")
             return
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(_same(value, option) for option in schema["enum"]):
         errors.append(f"{path}: must be one of {json.dumps(schema['enum'])[:200]}, got {_show(value)}")
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not _same(value, schema["const"]):
         errors.append(f"{path}: must equal {_show(schema['const'])}")
 
     if isinstance(value, str):
@@ -313,10 +422,15 @@ def _check(value: Any, schema: Any, root: dict, path: str, errors: list[str], li
         for name, sub in props.items():
             if name in value:
                 _check(value[name], sub, root, f"{path}.{name}", errors, limit)
+        patterns = schema.get("patternProperties") or {}
+        for pattern, sub in patterns.items():
+            for name in value:
+                if re.search(pattern, str(name)):
+                    _check(value[name], sub, root, f"{path}.{name}", errors, limit)
         extra = schema.get("additionalProperties")
         if extra is not None and extra is not True:
             for name in value:
-                if name in props:
+                if name in props or any(re.search(p, str(name)) for p in patterns):
                     continue
                 if extra is False:
                     errors.append(f"{path}: unexpected key {name!r}")
@@ -365,27 +479,34 @@ def _show(value: Any) -> str:
 # -------------------------------------------------------------- JSON replies
 
 
-def parse_json_reply(text: str) -> Any:
+def parse_json_reply(text: str, schema: dict | None = None) -> Any:
     """Pull one JSON value out of a model reply.
 
-    Tries the whole reply, then fenced blocks, then the first position where a
-    JSON object or array decodes. Raises ``ValueError`` when nothing parses.
+    The whole reply is tried first, then fenced blocks, then JSON objects and
+    arrays inside prose. A reply can hold several values: a draft, an example,
+    a citation like ``[3]``. With a ``schema``, the last one that satisfies it
+    is the answer; without one, the longest. Raises ``ValueError`` when
+    nothing parses.
     """
-    stripped = text.strip()
-    try:
-        return json.loads(stripped)
-    except ValueError:
-        pass
+    text = re.sub(r"<think(?:ing)?>.*?</think(?:ing)?>", "", text, flags=re.S)
+    with contextlib.suppress(ValueError, RecursionError):
+        return json.loads(text.strip())
+    found: list[tuple[int, Any]] = []  # (length, value), in reading order
     for match in re.finditer(r"```(?:json|JSON)?\s*\n(.*?)```", text, re.S):
-        try:
-            return json.loads(match.group(1).strip())
-        except ValueError:
-            continue
-    decoder = json.JSONDecoder()
-    for match in re.finditer(r"[\[{]", text):
-        try:
-            value, _ = decoder.raw_decode(text, match.start())
-            return value
-        except ValueError:
-            continue
-    raise ValueError("no JSON value found in the reply")
+        with contextlib.suppress(ValueError, RecursionError):
+            found.append((len(match.group(1)), json.loads(match.group(1).strip())))
+    if not any(not validate(value, schema) for _, value in found):
+        decoder = json.JSONDecoder()
+        position = 0
+        while match := re.compile(r"[\[{]").search(text, position):
+            position = match.end()
+            with contextlib.suppress(ValueError, RecursionError):
+                value, position = decoder.raw_decode(text, match.start())
+                found.append((position - match.start(), value))
+    if not found:
+        raise ValueError("no JSON value found in the reply")
+    if schema:
+        for _, value in reversed(found):
+            if not validate(value, schema):
+                return value
+    return max(found, key=lambda item: item[0])[1]

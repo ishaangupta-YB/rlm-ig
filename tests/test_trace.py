@@ -609,3 +609,65 @@ def test_console_survives_a_closed_stream():
 def test_agent_label():
     assert agent_label("0") == "root" and agent_label("") == "root"
     assert agent_label("0.2") == "2" and agent_label("0.2.1") == "2.1"
+
+
+# ------------------------------------------------------------- odd text and files
+
+
+def test_half_a_surrogate_pair_is_written_and_read_back(tmp_path):
+    path = tmp_path / "t.jsonl"
+    writer = TraceWriter(path)
+    writer(ev("run.start", task="bad \ud83d text"))
+    writer(ev("note", message="after é"))
+    writer.close()
+    assert [e.get("task", e.get("message")) for e in read_trace(path)] == ["bad \ud83d text", "after é"]
+    path.read_text(encoding="utf-8")
+
+
+def test_infinite_numbers_are_written_as_null(tmp_path):
+    path = tmp_path / "t.jsonl"
+    writer = TraceWriter(path)
+    writer(ev("run.start", task="t", budget={"max_usd": float("inf"), "list": [float("nan"), 1.5]}))
+    writer.close()
+    assert "Infinity" not in path.read_text() and "NaN" not in path.read_text()
+    assert read_trace(path)[0]["budget"] == {"max_usd": None, "list": [None, 1.5]}
+
+
+def test_the_html_report_is_valid_with_infinite_numbers_and_broken_text():
+    events = [
+        evd("run.start", task="half \ud83d", max_usd=float("inf")),
+        evd("agent.start", task="half \ud83d"),
+        evd("agent.end", status="ok", seconds=1.0),
+        evd("run.end", status="ok", seconds=1.0, answer=[float("nan"), "\ud83d"]),
+    ]
+    page = report.render_html(events)
+    page.encode("utf-8")
+    start = page.index("{", page.index('type="application/json"'))
+    data = page[start : page.index("</script>", start)]
+
+    def refuse(name):
+        raise AssertionError(f"{name} is not JSON")
+
+    json.loads(data, parse_constant=refuse)
+    report.outline(events, full=True).encode("utf-8")
+
+
+@pytest.mark.parametrize("line", ["[1]", "3", '"text"', "null", "{}", '{"kind": 5}', "[" * 100_000, "\x00\x01"])
+def test_lines_that_are_not_events_are_skipped(tmp_path, line):
+    path = tmp_path / "t.jsonl"
+    path.write_text(f'{line}\n{{"kind": "note", "message": "m"}}\n')
+    assert [e["kind"] for e in read_trace(path)] == ["note"]
+
+
+def test_a_file_that_is_not_a_trace_gives_an_error_and_no_traceback(tmp_path, capsys):
+    from rlm_ig.cli import main
+
+    path = tmp_path / "t.jsonl"
+    for text in ("[1]\n", "\xff\xfe not text"):
+        path.write_text(text, encoding="latin-1")
+        assert main(["trace", str(path)]) != 0
+        assert "contains no events" in capsys.readouterr().err
+    path.write_text('{"kind": "run.start", "task": 5}\n{"kind": "agent.start", "agent": [1]}\n')
+    for extra in ([], ["--full"], ["--html", str(tmp_path / "out.html")]):
+        assert main(["trace", str(path), *extra]) != 0
+        assert "not a trace rlm-ig can read" in capsys.readouterr().err

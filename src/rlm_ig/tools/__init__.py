@@ -9,7 +9,6 @@ never sees.
 
 from __future__ import annotations
 
-import asyncio
 import inspect
 import keyword
 import re
@@ -18,6 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..errors import ConfigError, ToolError
+from ..threads import in_thread
 
 
 @dataclass
@@ -142,7 +142,7 @@ class Toolbox:
         try:
             if target.is_async:
                 return await target.fn(*args, **kwargs)
-            result = await asyncio.to_thread(target.fn, *args, **kwargs)
+            result = await in_thread(target.fn, *args, **kwargs)
             if inspect.isawaitable(result):
                 result = await result
             return result
@@ -153,7 +153,7 @@ class Toolbox:
 
 
 RESERVED = frozenset(
-    "context ask ask_map delegate delegate_map submit peek chunk grep Failed "
+    "context ask ask_map delegate delegate_map submit peek chunk grep outline leaves dig Hit Failed "
     "SubcallError BudgetExceeded DelegationRefused ToolError".split()
 )
 

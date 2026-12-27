@@ -13,9 +13,11 @@ every task and restored the next time the same path is opened.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
-from collections.abc import Iterable
+import secrets
+from collections.abc import AsyncIterator, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -55,52 +57,121 @@ class Session:
         self.history: list[dict[str, Any]] = []
         #: variables that could not be saved or restored, with the reason
         self.skipped: dict[str, str] = {}
+        #: why the last task could not be saved to ``path``, or None
+        self.save_error: str | None = None
         self._tools = list(tools or ())
         self._engine: Engine | None = None
         self._sandbox: Sandbox | None = None
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock: asyncio.Lock | None = None
+        self._opening: asyncio.Lock | None = None
+        #: parts of the file this worker could not load, kept so that saving does not drop them
+        self._unrestored: dict[str, dict[str, Any]] = {}
+        self._unrestored_imports: list[list] = []
+        self._unrestored_why: dict[str, str] = {}
+        self._stamp: tuple | None = None  # identifies the file as last read or written here
+        self._context_is_newer = False  # than the one in the file
 
     # ------------------------------------------------------------ lifecycle
 
     async def _ensure(self) -> Sandbox:
-        if self._engine is None:
-            self._engine = Engine(self.config, self._tools)
-        if self._sandbox is None:
-            await self._engine._connect_mcp()
-            base = self.config.sandbox
-            sandbox = Sandbox(SandboxOptions(**{**base.__dict__}), name="session")
-            await sandbox.start(None, tools=self._engine.toolbox.meta())
-            self._sandbox = sandbox
-            if self.path and self.path.is_file():
-                await self._load(sandbox)
+        if self._opening is None:
+            self._opening = asyncio.Lock()
+        async with self._opening:  # two callers at once must not start two workers
+            if self._engine is None:
+                self._engine = Engine(self.config, self._tools)
+            if self._sandbox is None:
+                if self.path:  # find out now, not after the first task has been paid for
+                    self.path.parent.mkdir(parents=True, exist_ok=True)
+                await self._engine._connect_mcp()
+                base = self.config.sandbox
+                sandbox = Sandbox(SandboxOptions(**{**base.__dict__}), name="session")
+                try:
+                    await sandbox.start(None, tools=self._engine.toolbox.meta())
+                    if self.path and self.path.is_file():
+                        await self._load(sandbox)
+                except BaseException:
+                    # Not kept: a retry would run on an empty REPL and then save that over the file.
+                    await sandbox.close()
+                    raise
+                sandbox.on_restart = self._saved_state
+                self._sandbox = sandbox
         return self._sandbox
 
     async def _load(self, sandbox: Sandbox) -> None:
         assert self.path is not None
+        stamp = _stamp(self.path)
         try:
             saved = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RlmError(f"could not read the session file {self.path}: {exc}") from exc
-        if saved.get("version") != STATE_VERSION:
-            raise RlmError(f"{self.path} was written by an incompatible version (state version {saved.get('version')})")
-        self.history = list(saved.get("history") or [])
+        version = saved.get("version") if isinstance(saved, dict) else None
+        if version != STATE_VERSION:
+            raise RlmError(f"{self.path} was written by an incompatible version (state version {version})")
         state = saved.get("state") or {}
         failed = await sandbox.restore(state)
-        self.skipped = {**(state.get("skipped") or {}), **failed}
         await sandbox.describe()
+        self.history = list(saved.get("history") or [])
+        self._unrestored = {
+            "vars": {k: v for k, v in (state.get("vars") or {}).items() if k in failed},
+            "defs": {k: v for k, v in (state.get("defs") or {}).items() if k in failed},
+        }
+        self._unrestored_imports = [item for item in state.get("imports") or [] if (item[1] or item[0]) in failed]
+        self._unrestored_why = failed
+        self.skipped = {**(state.get("skipped") or {}), **failed}
+        self._stamp = stamp
+        self._context_is_newer = False
+
+    def _saved_state(self) -> dict | None:
+        """What a replacement worker starts from: the namespace as last saved."""
+        if self.path is None or self._stamp is None or _stamp(self.path) != self._stamp:
+            return None
+        try:
+            state = json.loads(self.path.read_text(encoding="utf-8")).get("state") or {}
+        except (OSError, ValueError):
+            return None
+        if self._context_is_newer:
+            state.get("vars", {}).pop("context", None)
+        return state
 
     async def asave(self) -> None:
         """Write the namespace and history to ``path`` (atomic replace)."""
         if self.path is None or self._sandbox is None:
             return
         state = await self._sandbox.snapshot(self.max_snapshot_bytes)
+        self._carry_over(state)
         self.skipped = dict(state.get("skipped") or {})
         payload = {"version": STATE_VERSION, "history": self.history, "state": state}
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_name(self.path.name + ".tmp")
-        temp.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(temp, self.path)
+        # A name of its own: two processes writing one temporary file would mix their data.
+        temp = self.path.with_name(f"{self.path.name}.{secrets.token_hex(4)}.tmp")
+        try:
+            temp.write_text(json.dumps(payload), encoding="utf-8")
+            async with _folder_lock(self.path.parent):
+                current = _stamp(self.path)
+                if current is not None and current != self._stamp:
+                    raise RlmError(
+                        f"{self.path} was changed by another session since this one read it, so it was left alone; "
+                        "set session.path to another file to save this session"
+                    )
+                os.replace(temp, self.path)
+                self._stamp = _stamp(self.path)
+        finally:
+            temp.unlink(missing_ok=True)
+        self._context_is_newer = "context" not in (state.get("vars") or {})
+
+    def _carry_over(self, state: dict[str, Any]) -> None:
+        """Keep what could not be restored in the file, for a time when it can be."""
+        present = {**state.get("vars", {}), **state.get("defs", {}), **state.get("skipped", {})}
+        for kind, items in self._unrestored.items():
+            for name, item in items.items():
+                if name not in present:
+                    state.setdefault(kind, {})[name] = item
+                    state.setdefault("skipped", {})[name] = self._unrestored_why[name]
+        known = [item[0] for item in state.get("imports", [])]
+        for item in self._unrestored_imports:
+            if item[0] not in known:
+                state.setdefault("imports", []).append(item)
 
     async def aclose(self) -> None:
         sandbox, self._sandbox = self._sandbox, None
@@ -126,9 +197,11 @@ class Session:
         async with self._lock:  # one task at a time per REPL
             sandbox = await self._ensure()
             assert self._engine is not None
+            lost = await sandbox.check()
             if context is not None:
+                self._context_is_newer = True
                 await sandbox.set_context(context)
-            notes = await self._notes(sandbox)
+            notes = await self._notes(sandbox, lost)
             result = await self._engine.solve(
                 task, context, schema=schema, on_event=on_event, sandbox=sandbox, notes=notes
             )
@@ -139,15 +212,23 @@ class Session:
                     "answer": clip_middle(_answer_text(result.answer), 2000) if result.status != "failed" else None,
                 }
             )
+            self.save_error = None
             if self.path is not None:
-                await self.asave()
+                try:
+                    await self.asave()
+                except (RlmError, OSError) as exc:
+                    # The answer is paid for: hand it over, and say what went wrong.
+                    self.save_error = f"the session was not saved: {exc}"
+                    result.note = f"{result.note}; {self.save_error}" if result.note else self.save_error
             return result
 
-    async def _notes(self, sandbox: Sandbox) -> str:
+    async def _notes(self, sandbox: Sandbox, lost: str = "") -> str:
         rows = await sandbox.inventory()
         if not self.history and not rows:
             return ""
         lines = ["This REPL has already been used in this session. Its variables are still defined; reuse them."]
+        if lost:
+            lines = ["This session has been used before. " + lost]
         if self.history:
             lines.append("")
             lines.append("Earlier tasks and their answers:")
@@ -165,9 +246,11 @@ class Session:
                 lines.append(f"  {row['name']} ({row['type']}): {row['preview']}")
             if len(rows) > 60:
                 lines.append(f"  ... and {len(rows) - 60} more")
-        if self.skipped:
+        # A lock made in this very REPL cannot be saved, but it is still here.
+        missing = sorted(set(self.skipped) - {row["name"] for row in rows})
+        if missing:
             lines.append("")
-            lines.append("Not carried over from the saved session: " + ", ".join(sorted(self.skipped)))
+            lines.append("Not carried over from the saved session: " + ", ".join(missing))
         return "\n".join(lines)
 
     async def avariables(self) -> list[dict[str, str]]:
@@ -194,7 +277,16 @@ class Session:
             # A private loop that lives as long as the session: the REPL worker
             # and backend processes are bound to it.
             self._loop = asyncio.new_event_loop()
-        return self._loop.run_until_complete(coro)
+        task = self._loop.create_task(coro)
+        try:
+            return self._loop.run_until_complete(task)
+        except BaseException:
+            if not task.done():
+                # Ctrl-C stops the loop, not the task. Left pending, it would go
+                # on (and go on spending) the next time this session is used.
+                task.cancel()
+                self._loop.run_until_complete(asyncio.wait({task}))
+            raise
 
     def run(
         self, task: str, context: Any = None, *, schema: Any = None, on_event: EventHandler | None = None
@@ -214,10 +306,44 @@ class Session:
             self._loop.run_until_complete(self.aclose())
         finally:
             self._loop.close()
-            self._loop = None
+            self._loop = self._lock = self._opening = None  # locks belong to the loop they were used on
 
     def __enter__(self) -> Session:
         return self
 
     def __exit__(self, *exc: Any) -> None:
         self.close()
+
+
+def _stamp(path: Path) -> tuple | None:
+    """What changes whenever someone replaces or rewrites the file. None when there is no file."""
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    return (str(path), info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+@contextlib.asynccontextmanager
+async def _folder_lock(folder: Path) -> AsyncIterator[None]:
+    """Hold an advisory lock on ``folder`` for the moment it takes to compare and replace a file.
+
+    Best effort: some systems and network drives have no such locks, and then
+    the comparison alone has to do.
+    """
+    handle = None
+    with contextlib.suppress(ImportError, OSError):
+        import fcntl
+
+        handle = os.open(folder, os.O_RDONLY)
+        for _ in range(100):
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                await asyncio.sleep(0.02)
+    try:
+        yield
+    finally:
+        if handle is not None:
+            os.close(handle)  # lets go of the lock too

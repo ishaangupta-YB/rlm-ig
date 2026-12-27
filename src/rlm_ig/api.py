@@ -108,8 +108,13 @@ class Engine:
         from .tools.mcp import connect  # deferred: most runs use no MCP server
 
         self._mcp = await connect(self.config.mcp)
-        for mcp_tool in self._mcp.tools:
-            self.toolbox.add(mcp_tool)
+        try:
+            for mcp_tool in self._mcp.tools:
+                self.toolbox.add(mcp_tool)
+        except BaseException:  # a name clash: do not let a second run start half-connected
+            clients, self._mcp = self._mcp, None
+            await clients.close()
+            raise
 
     async def solve(
         self,
@@ -137,8 +142,13 @@ class Engine:
         if on_event is not None:
             sinks.append(on_event)
         events = Events(sinks)
+        if cfg.max_usd is not None:
+            for model in {id(m): m for m in (self.model, self.sub_model)}.values():
+                await model.find_price()
         run = Run(cfg, self.model, self.sub_model, toolbox=self.toolbox, events=events)
-        root = Agent(run, task=task, context=context, schema=json_schema, sandbox=sandbox, notes=notes)
+        root = Agent(
+            run, task=task, context=context, schema=json_schema, sandbox=sandbox, notes=notes, check=_builder(schema)
+        )
 
         result = Result(model=self.model.spec, sub_model=self.sub_model.spec)
         started = time.monotonic()
@@ -164,7 +174,11 @@ class Engine:
             result.answer = await asyncio.wait_for(root.execute(), hard_stop)
             if root.forced:
                 result.status, result.note = "partial", f"answer produced by a forced wrap-up ({root.forced})"
+            elif root.prose:
+                result.note = "the model never called submit(); its last reply was taken as the answer"
             result.parsed = _parse(schema, result.answer)
+            if result.parsed is None and _is_buildable(schema) and not result.note:
+                result.note = f"the answer matches the schema, but {schema.__name__} could not be built from it"
         except TimeoutError:
             result.status, result.error = "failed", f"run exceeded its time limit of {cfg.timeout:g}s"
         except RlmError as exc:
@@ -236,11 +250,32 @@ def _context_line(context: Any, sandbox: Sandbox | None) -> str:
         return f"context: {type(context).__name__}"
 
 
+def _is_buildable(schema: Any) -> bool:
+    return isinstance(schema, type) and (hasattr(schema, "model_validate") or dataclasses.is_dataclass(schema))
+
+
+def _builder(schema: Any) -> Callable[[Any], list[str]] | None:
+    """A check that an answer really builds the caller's class.
+
+    A class can demand more than its JSON Schema says (a Pydantic validator, a
+    ``__post_init__``), and the model can fix that while its variables exist.
+    """
+    if not _is_buildable(schema):
+        return None
+
+    def check(answer: Any) -> list[str]:
+        try:
+            build(schema, answer)
+        except Exception as exc:  # noqa: BLE001 - whatever the class raises is the feedback
+            return [f"$: cannot build {schema.__name__}: {exc}"]
+        return []
+
+    return check
+
+
 def _parse(schema: Any, answer: Any) -> Any:
     """Build an instance of the caller's schema class from a validated answer."""
-    if schema is None or isinstance(schema, dict) or not isinstance(schema, type):
-        return None
-    if not (hasattr(schema, "model_validate") or dataclasses.is_dataclass(schema)):
+    if not _is_buildable(schema):
         return None
     try:
         return build(schema, answer)

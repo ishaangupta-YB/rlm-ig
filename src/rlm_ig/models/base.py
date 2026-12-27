@@ -81,6 +81,13 @@ class Model(abc.ABC):
         finally:
             await chat.close()
 
+    async def find_price(self) -> bool:
+        """Learn the model's price if that takes a request; returns whether cost is known.
+
+        Called once before a run that has a ``max_usd`` limit.
+        """
+        return self.reports_cost
+
     async def close(self) -> None:  # noqa: B027 - optional hook
         """Release run-wide resources (servers, clients)."""
 

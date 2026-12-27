@@ -194,3 +194,62 @@ def test_spec_strings_resolve_to_this_backend(cfg):
     assert resolve("claude-code:opus", cfg).model_name == "opus"
     assert resolve("claude:haiku", cfg).spec == "claude-code:haiku"
     assert sys.executable  # keep the import used on every platform
+
+
+def test_repeated_questions_use_a_process_that_is_already_started(fake):
+    make, read_log = fake
+    model = make(["a", "b", "c", "d"])
+
+    async def go():
+        try:
+            replies = [(await model.complete("SYS", q)).text for q in ("one", "two", "three")]
+            spare = model._spare
+            await model.complete("OTHER", "four")
+            return replies, spare
+        finally:
+            await model.close()
+
+    replies, spare = run_async(go())
+    log = read_log()
+    assert replies == ["a", "b", "c"] and spare is not None
+    assert [e["user"] for e in log if "user" in e] == ["one", "two", "three", "four"]  # each saw only its own question
+    # Four questions, plus the spare that the change of system prompt made useless.
+    assert sum("argv" in e for e in log) == 5
+    assert model._spare is None and not model._chores
+
+
+def test_a_single_question_starts_a_single_process(fake):
+    make, read_log = fake
+    model = make(["a"])
+
+    async def go():
+        await model.complete("SYS", "one")
+        await model.close()
+
+    run_async(go())
+    assert sum("argv" in e for e in read_log()) == 1
+
+
+def test_a_spare_process_that_died_is_replaced(fake):
+    make, _ = fake
+    model = make(["a", "b", "c"])
+
+    async def go():
+        try:
+            await model.complete("SYS", "one")
+            await model.complete("SYS", "two")
+            await model._spare.warm()
+            model._spare._proc.kill()
+            await model._spare._proc.wait()
+            return (await model.complete("SYS", "three")).text
+        finally:
+            await model.close()
+
+    assert run_async(go()) == "c"
+
+
+def test_one_model_can_serve_several_event_loops(fake):
+    make, _ = fake
+    model = make(["a", "b", "c", "d"])
+    assert [run_async(model.complete("SYS", q)).text for q in "1234"] == ["a", "b", "c", "d"]
+    run_async(model.close())

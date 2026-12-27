@@ -79,8 +79,10 @@ class Limits:
 class Ledger:
     """Tracks spend for a run and refuses new model calls past a limit.
 
-    A call is counted when it is *reserved*, before the request is made, so
-    concurrent agents cannot all slip under the ceiling together.
+    A call is counted when it is *reserved*, just before the request is made,
+    so ``max_calls`` is exact. Cost, tokens and time are known only once a
+    call has finished: requests already in flight (at most ``max_parallel``)
+    still complete after one of those limits is reached.
     """
 
     limits: Limits = field(default_factory=Limits)

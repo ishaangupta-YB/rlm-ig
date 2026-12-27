@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from .config import PROJECT_FILE, Config, session_dir, user_config_path
 from .errors import RlmError
 from .loaders import load_many
 from .models import anthropic_key_set, anthropic_sdk_installed, detect, resolve
+from .schema import check_schema
 from .trace import latest_trace, read_trace
 from .trace.report import outline, render_html
 
@@ -67,7 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         metavar="PATH",
-        help="data to explore: a file or directory; repeat for several (default: stdin if piped)",
+        help="data to explore: a file, directory or .zip; repeat for several (default: stdin if piped)",
     )
     run.add_argument("-m", "--model", help="root model, provider:model (default: first available backend)")
     run.add_argument("-s", "--sub-model", help="model for ask() calls and sub-agents (default: same as --model)")
@@ -112,6 +114,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
+    for stream in (sys.stdout, sys.stderr):
+        # A character the terminal cannot show must not cost a finished answer.
+        with contextlib.suppress(AttributeError, ValueError):
+            stream.reconfigure(errors="backslashreplace")
     # `rlm "question" -f data` is shorthand for `rlm run "question" -f data`.
     if argv and argv[0] not in COMMANDS and argv[0] not in ("-h", "--help", "--version"):
         argv.insert(0, "run")
@@ -134,6 +140,10 @@ def main(argv: list[str] | None = None) -> int:
     except RlmError as exc:
         print(f"rlm: {exc}", file=sys.stderr)
         return 1
+    except BrokenPipeError:  # `rlm ... | head`: the reader has what it wanted
+        with contextlib.suppress(Exception):
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
     except OSError as exc:  # an unreadable file, a directory that cannot be written, ...
         print(f"rlm: {exc}", file=sys.stderr)
         return 1
@@ -170,12 +180,8 @@ def _execute(coro_factory) -> Any:
 
 
 def _run(args: argparse.Namespace) -> int:
-    context = None
-    if args.file:
-        context = load_many(args.file)
-    elif not sys.stdin.isatty():
-        piped = sys.stdin.read()
-        context = piped if piped else None
+    # Everything that can be wrong with the command line is checked before the
+    # data is read, and the data before the first model call is paid.
     verbosity = 0 if args.quiet else 2 if args.verbose else 1
     config = Config.load(
         args.config,
@@ -192,6 +198,18 @@ def _run(args: argparse.Namespace) -> int:
         sandbox=_sandbox_arg(args.sandbox),
     )
     schema = _schema_arg(args.schema)
+    if schema is not None:
+        check_schema(schema)
+    if args.output and not Path(args.output).absolute().parent.is_dir():
+        raise RlmError(f"--output: no such directory: {Path(args.output).absolute().parent}")
+    engine = Engine(config) if not args.session else None
+    context = None
+    if args.file:
+        with warnings.catch_warnings():
+            warnings.showwarning = lambda message, *_, **__: print(f"rlm: note: {message}", file=sys.stderr)
+            context = load_many(args.file)
+    elif sys.stdin is not None and not sys.stdin.isatty():
+        context = _read_stdin() or None
 
     async def go() -> Result:
         if args.session:
@@ -199,7 +217,7 @@ def _run(args: argparse.Namespace) -> int:
 
             async with Session(config=config, path=_session_path(args.session)) as session:
                 return await session.arun(args.task, context, schema=schema)
-        engine = Engine(config)
+        assert engine is not None
         try:
             return await engine.solve(args.task, context, schema=schema)
         finally:
@@ -219,6 +237,14 @@ def _session_path(name: str) -> str:
     return str(session_dir() / f"{name}.json")
 
 
+def _read_stdin() -> str:
+    """Piped data is UTF-8, like files, whatever the terminal's encoding is."""
+    from .loaders import _decode
+
+    raw = getattr(sys.stdin, "buffer", None)
+    return sys.stdin.read() if raw is None else _decode(raw.read())
+
+
 def _emit(result: Result, args: argparse.Namespace) -> int:
     if args.json:
         text = json.dumps(result.to_dict(), indent=2, ensure_ascii=False, default=str)
@@ -228,10 +254,12 @@ def _emit(result: Result, args: argparse.Namespace) -> int:
         text = result.answer
     else:
         text = json.dumps(result.answer, indent=2, ensure_ascii=False, default=str)
-    if text:
-        print(text)
     if args.output and result.status != "failed":
-        Path(args.output).write_text(text + "\n", encoding="utf-8")
+        Path(args.output).write_text(text + "\n", encoding="utf-8", errors="backslashreplace")
+    if text:
+        print(text, flush=True)
+    if result.note and result.status == "ok":
+        print(f"rlm: note: {result.note}", file=sys.stderr)
     if result.status == "failed" and (args.quiet or args.json):
         print(f"rlm: {result.error}", file=sys.stderr)
     return {"ok": 0, "partial": 2}.get(result.status, 1)

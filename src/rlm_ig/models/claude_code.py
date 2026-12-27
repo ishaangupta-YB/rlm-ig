@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 import tempfile
+from collections.abc import Coroutine
 from typing import Any
 
 from .. import procs
@@ -77,6 +78,43 @@ class ClaudeCode(Model):
         self.parallel = int(settings.get("parallel", self.parallel))
         #: filled from the CLI's init event: served model, auth source, version
         self.info: dict[str, Any] = {}
+        self._asked: str | None = None  # system prompt of the latest one-shot call
+        self._spare: _ClaudeChat | None = None  # a started process with that prompt
+        self._chores: set[asyncio.Task] = set()
+
+    async def complete(self, system: str, prompt: str) -> Reply:
+        """One question, one answer.
+
+        Starting and stopping the CLI takes about as long as a short answer.
+        So the process is shut down in the background, and once a system
+        prompt repeats, one process is kept started for the next question.
+        """
+        chat, self._spare = self._spare, None
+        if chat is not None and chat.loop is not asyncio.get_running_loop():
+            chat = None  # left by an event loop that has ended, which also stopped its process
+        if chat is not None and chat.system != system:
+            self._later(chat.close())
+            chat = None
+        chat = chat or _ClaudeChat(self, system)
+        try:
+            return await chat.send(prompt)
+        finally:
+            self._later(chat.close())
+            if self._asked == system and self._spare is None:
+                self._spare = _ClaudeChat(self, system)
+                self._later(self._spare.warm())
+            self._asked = system
+
+    def _later(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.ensure_future(work)
+        self._chores.add(task)
+        task.add_done_callback(self._chores.discard)
+
+    async def close(self) -> None:
+        spare, self._spare, self._asked = self._spare, None, None
+        await asyncio.gather(*self._chores, return_exceptions=True)
+        if spare is not None and spare.loop is asyncio.get_running_loop():
+            await spare.close()
 
     def chat(self, system: str) -> Chat:
         return _ClaudeChat(self, system)
@@ -136,8 +174,17 @@ class _ClaudeChat(Chat):
         self._stderr_task: asyncio.Task | None = None
         self._billed = 0.0
         self._history: list[tuple[str, str]] = []
+        self._starting = asyncio.Lock()
+        self.loop = asyncio.get_running_loop()
 
     # ------------------------------------------------------------- process
+
+    async def warm(self) -> None:
+        """Start the process ahead of the first message; ``send`` retries a failure."""
+        async with self._starting:
+            if self._proc is None:
+                with contextlib.suppress(ModelError):
+                    await self._start()
 
     async def _start(self) -> None:
         self._dir = tempfile.mkdtemp(prefix="rlm-claude-")
@@ -174,15 +221,18 @@ class _ClaudeChat(Chat):
     async def _stop(self, *, graceful: bool) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
-            if graceful:
-                with contextlib.suppress(Exception):
-                    if proc.stdin is not None:
-                        proc.stdin.close()
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(proc.wait(), 3)
+            try:
+                if graceful:
+                    with contextlib.suppress(Exception):
+                        if proc.stdin is not None:
+                            proc.stdin.close()
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(proc.wait(), 3)
+            finally:  # also when the wait above is cancelled
+                if proc.returncode is None:
+                    with contextlib.suppress(ProcessLookupError, OSError):
+                        proc.kill()
             if proc.returncode is None:
-                with contextlib.suppress(ProcessLookupError, OSError):
-                    proc.kill()
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(proc.wait(), 3)
             procs.untrack(proc.pid)
@@ -196,7 +246,8 @@ class _ClaudeChat(Chat):
             self._dir = None
 
     async def close(self) -> None:
-        await self._stop(graceful=True)
+        async with self._starting:
+            await self._stop(graceful=True)
 
     # ---------------------------------------------------------------- turns
 
@@ -220,8 +271,9 @@ class _ClaudeChat(Chat):
         raise ModelError(str(last))
 
     async def _turn(self, payload: str, on_text: TextSink | None) -> Reply:
-        if self._proc is None:
-            await self._start()
+        async with self._starting:
+            if self._proc is None:
+                await self._start()
         proc = self._proc
         assert proc is not None and proc.stdin is not None
         message = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": payload}]}}

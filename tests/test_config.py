@@ -515,3 +515,25 @@ def test_replace_rejects_unknown_names():
 def test_replace_validates_the_result():
     with pytest.raises(rlm.ConfigError, match="max_steps"):
         Config().replace(max_steps=0)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"max_steps": "3"}, {"max_steps": 2.5}, {"max_usd": True}, {"max_usd": float("nan")}, {"max_usd": float("inf")},
+        {"timeout": "soon"}, {"cell_timeout": "a"}, {"sandbox": "docker"}, {"providers": 3}, {"providers": {"x": 3}},
+        {"trace": "yes"},
+    ],
+    ids=str,
+)  # fmt: skip
+def test_wrong_types_are_config_errors_that_name_the_option(options):
+    (name,) = options
+    with pytest.raises(rlm.ConfigError, match=name):
+        rlm.Config(**options)
+
+
+def test_a_config_file_that_is_not_text_is_a_config_error(tmp_path):
+    path = tmp_path / "rlm.toml"
+    path.write_bytes(b'model = "\xff\xfe"')
+    with pytest.raises(rlm.ConfigError, match="rlm.toml"):
+        rlm.Config.load(path)

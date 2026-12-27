@@ -70,11 +70,9 @@ def resolve(spec: Any, config: Any) -> Model:
     settings = dict((config.providers or {}).get(provider) or {})
     kind = settings.pop("kind", None)
     if provider in _BUILTIN:
-        impl = provider if kind is None else _KINDS.get(kind, kind)
+        impl = provider if kind is None else _kind(provider, kind)
     elif kind is not None:
-        impl = _KINDS.get(kind)
-        if impl is None:
-            raise ConfigError(f"[providers.{provider}] kind={kind!r} is not one of: {', '.join(sorted(_KINDS))}")
+        impl = _kind(provider, kind)
     else:
         known = ", ".join(providers())
         raise ConfigError(
@@ -84,7 +82,17 @@ def resolve(spec: Any, config: Any) -> Model:
     module_name, class_name = _BUILTIN[impl]
     module = __import__(f"{__name__}.{module_name}", fromlist=[class_name])
     factory: Callable[..., Model] = getattr(module, class_name)
-    return factory(provider=provider, model=name, settings=settings, pricing=config.pricing or {})
+    try:
+        return factory(provider=provider, model=name, settings=settings, pricing=config.pricing or {})
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"[providers.{provider}] has a setting of the wrong type: {exc}") from exc
+
+
+def _kind(provider: str, kind: Any) -> str:
+    impl = _KINDS.get(kind) if isinstance(kind, str) else None
+    if impl is None:
+        raise ConfigError(f"[providers.{provider}] kind={kind!r} is not one of: {', '.join(sorted(_KINDS))}")
+    return impl
 
 
 def detect() -> str | None:

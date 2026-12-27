@@ -23,19 +23,25 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import http.client
 import json
+import keyword
 import os
 import signal
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 from .. import __version__, procs
 from ..errors import ConfigError, ToolError
+from ..threads import in_thread
 from . import Tool, safe_name
 
 PROTOCOL_VERSION = "2025-06-18"
+_MAX_LINE = 64 * 1024 * 1024  # longest message accepted from a stdio server
 _LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 _TYPES = {"string": "str", "integer": "int", "number": "float", "boolean": "bool", "array": "list", "object": "dict"}
@@ -43,6 +49,10 @@ _TYPES = {"string": "str", "integer": "int", "number": "float", "boolean": "bool
 
 class _RpcError(Exception):
     """The server answered a request with a JSON-RPC error."""
+
+
+class _SessionLost(ConnectionError):
+    """The server no longer knows the session id we sent."""
 
 
 class _Server:
@@ -69,7 +79,19 @@ class _Server:
 
     async def handshake(self) -> list[dict[str, Any]]:
         """Initialise the connection and return every tool the server lists."""
-        hello = await self.request(
+        await self._hello(self.request)
+        tools: list[dict[str, Any]] = []
+        cursor, seen = None, set()
+        while True:
+            page = await self.request("tools/list", {"cursor": cursor} if cursor else {})
+            tools.extend((page or {}).get("tools") or [])
+            cursor = (page or {}).get("nextCursor")
+            if not cursor or cursor in seen:  # a server that repeats a cursor would never finish
+                return tools
+            seen.add(cursor)
+
+    async def _hello(self, request: Callable[..., Any]) -> None:
+        hello = await request(
             "initialize",
             {
                 "protocolVersion": PROTOCOL_VERSION,
@@ -79,14 +101,6 @@ class _Server:
         )
         self.protocol = (hello or {}).get("protocolVersion") or PROTOCOL_VERSION
         await self.notify("notifications/initialized")
-        tools: list[dict[str, Any]] = []
-        cursor = None
-        while True:
-            page = await self.request("tools/list", {"cursor": cursor} if cursor else {})
-            tools.extend((page or {}).get("tools") or [])
-            cursor = (page or {}).get("nextCursor")
-            if not cursor:
-                return tools
 
 
 class _Stdio(_Server):
@@ -97,6 +111,7 @@ class _Stdio(_Server):
         self._reader: asyncio.Task | None = None
         self._errors: asyncio.Task | None = None
         self._stderr = b""
+        self._dead: str | None = None  # why nothing more can come from the server
         self._write = asyncio.Lock()
 
     async def start(self) -> None:
@@ -110,7 +125,7 @@ class _Stdio(_Server):
                 stderr=asyncio.subprocess.PIPE,
                 cwd=self.spec.get("cwd"),
                 env=env,
-                limit=64 * 1024 * 1024,
+                limit=_MAX_LINE,
                 start_new_session=(os.name == "posix"),
             )
         except OSError as exc:
@@ -132,12 +147,16 @@ class _Stdio(_Server):
         assert self._proc is not None and self._proc.stdout is not None
         try:
             while True:
-                line = await self._proc.stdout.readline()
+                try:
+                    line = await self._proc.stdout.readline()
+                except ValueError:
+                    self._too_long()
+                    continue  # with what is left of that line, which is not JSON either
                 if not line:
                     break
                 try:
                     message = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue  # servers sometimes log to stdout; skip anything that is not JSON
                 if not isinstance(message, dict):
                     continue
@@ -145,16 +164,26 @@ class _Stdio(_Server):
                     if "id" in message:  # a request from the server to us
                         await self._answer(message)
                     continue
-                future = self._pending.pop(message.get("id"), None)
+                reply_to = message.get("id")
+                future = self._pending.pop(reply_to, None) if isinstance(reply_to, int) else None
                 if future is not None and not future.done():
                     future.set_result(message)
         finally:
             tail = self._stderr.decode("utf-8", "replace").strip().splitlines()[-3:]
             why = "the server exited" + (": " + " | ".join(tail) if tail else "")
+            self._dead = why
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError(why))
             self._pending.clear()
+
+    def _too_long(self) -> None:
+        # The id was in the part that is gone. With one request waiting there is
+        # no doubt whose reply it was; with several they are left to time out.
+        if len(self._pending) == 1:
+            _, future = self._pending.popitem()
+            if not future.done():
+                future.set_exception(ConnectionError(f"the reply is larger than {_MAX_LINE // 1024 // 1024} MB"))
 
     async def _answer(self, message: dict[str, Any]) -> None:
         reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
@@ -167,7 +196,9 @@ class _Stdio(_Server):
 
     async def _send(self, message: dict[str, Any]) -> None:
         if self._proc is None or self._proc.stdin is None or self._proc.returncode is not None:
-            raise ConnectionError("the server is not running")
+            raise ConnectionError(self._dead or "the server is not running")
+        if self._dead:
+            raise ConnectionError(self._dead)
         async with self._write:
             self._proc.stdin.write(json.dumps(message).encode("utf-8") + b"\n")
             await self._proc.stdin.drain()
@@ -219,10 +250,12 @@ class _Http(_Server):
         self.headers = {str(k): str(v) for k, v in (spec.get("headers") or {}).items()}
         self.session: str | None = None
         self.protocol: str | None = None
+        self._renewal = asyncio.Lock()
         host = urllib.parse.urlsplit(self.url).hostname or ""
         self._opener = _DIRECT if host in _LOOPBACK else urllib.request.build_opener()
 
     def _post(self, message: dict[str, Any]) -> Any:
+        deadline = time.monotonic() + self.timeout
         headers = {"content-type": "application/json", "accept": "application/json, text/event-stream", **self.headers}
         if self.session:
             headers["mcp-session-id"] = self.session
@@ -230,29 +263,54 @@ class _Http(_Server):
             headers["mcp-protocol-version"] = self.protocol
         request = urllib.request.Request(self.url, data=json.dumps(message).encode(), method="POST", headers=headers)
         try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                self.session = response.headers.get("mcp-session-id") or self.session
+            # The socket gets a little longer than the request, whose limit is enforced by the caller.
+            with self._opener.open(request, timeout=self.timeout + 1) as response:
+                if message["method"] == "initialize":
+                    self.session = response.headers.get("mcp-session-id")
                 if "id" not in message:
                     return None
                 if "text/event-stream" in (response.headers.get("content-type") or ""):
-                    return _from_sse(response, message["id"])
+                    return _from_sse(response, message["id"], deadline)
                 body = response.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace").strip()[:300]
-            raise ConnectionError(f"HTTP {exc.code}{': ' + detail if detail else ''}") from None
+            kind = _SessionLost if exc.code == 404 and "mcp-session-id" in headers else ConnectionError
+            raise kind(f"HTTP {exc.code}{': ' + detail if detail else ''}") from None
         except urllib.error.URLError as exc:
             raise ConnectionError(str(exc.reason)) from None
+        except http.client.HTTPException as exc:
+            raise ConnectionError(f"broken HTTP reply: {exc!r}") from None
         return json.loads(body) if body.strip() else None
 
     async def request(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        async with self._renewal:  # held only while a new session is being set up
+            session = self.session
+        try:
+            return await self._exchange(method, params)
+        except _SessionLost:
+            async with self._renewal:
+                if self.session == session:  # else another request has renewed it already
+                    self.session = self.protocol = None
+                    await self._hello(self._exchange)
+            return await self._exchange(method, params)
+
+    async def _exchange(self, method: str, params: dict[str, Any] | None = None) -> Any:
         message = {"jsonrpc": "2.0", "id": self._next_id(), "method": method, "params": params or {}}
-        reply = await asyncio.to_thread(self._post, message)
+        reply = await self._timed(message)
         if reply is None:
             raise ConnectionError(f"the server sent no response to {method}")
         return _result(reply)
 
+    async def _timed(self, message: dict[str, Any]) -> Any:
+        # A socket timeout starts again with every byte, so on its own it never
+        # ends a request to a server that keeps an event stream alive.
+        try:
+            return await asyncio.wait_for(in_thread(self._post, message), self.timeout)
+        except TimeoutError:
+            raise TimeoutError(f"no reply to {message['method']} within {self.timeout:g}s") from None
+
     async def notify(self, method: str) -> None:
-        await asyncio.to_thread(self._post, {"jsonrpc": "2.0", "method": method})
+        await self._timed({"jsonrpc": "2.0", "method": method})
 
     async def close(self) -> None:
         if not self.session:
@@ -260,13 +318,15 @@ class _Http(_Server):
         headers = {**self.headers, "mcp-session-id": self.session}
         request = urllib.request.Request(self.url, method="DELETE", headers=headers)
         with contextlib.suppress(Exception):  # ending the session is a courtesy; many servers do not implement it
-            await asyncio.to_thread(lambda: self._opener.open(request, timeout=5).close())
+            await in_thread(lambda: self._opener.open(request, timeout=5).close())
 
 
-def _from_sse(response: Any, request_id: int) -> Any:
+def _from_sse(response: Any, request_id: int, deadline: float) -> Any:
     """Read server-sent events until the JSON-RPC response for ``request_id``."""
     data: list[str] = []
     for raw in response:
+        if time.monotonic() > deadline:
+            raise TimeoutError("the event stream went on past the time limit")
         line = raw.decode("utf-8", "replace").rstrip("\r\n")
         if line.startswith("data:"):
             data.append(line[5:].lstrip())
@@ -307,7 +367,7 @@ def _signature(schema: dict[str, Any]) -> str:
     return f"(*, {', '.join(parts)}) -> Any" if parts else "() -> Any"
 
 
-def _doc(spec: dict[str, Any]) -> str:
+def _doc(spec: dict[str, Any], local: str) -> str:
     lines = [str(spec.get("description") or "").strip() or f"MCP tool {spec.get('name')}."]
     properties = (spec.get("inputSchema") or {}).get("properties") or {}
     described = [
@@ -315,6 +375,10 @@ def _doc(spec: dict[str, Any]) -> str:
     ]
     if described:
         lines += ["", "Args:"] + [f"    {name}: {text}" for name, text in described]
+    odd = [name for name in properties if not name.isidentifier() or keyword.iskeyword(name)]
+    if odd:
+        example = ", ".join(f"{json.dumps(name)}: ..." for name in odd)
+        lines += ["", f"Not every argument name is a Python name. Call it with {local}(**{{{example}}})."]
     return "\n".join(lines)
 
 
@@ -330,9 +394,14 @@ def _convert(result: dict[str, Any], label: str) -> Any:
     return content
 
 
-def _wrap(server: _Server, spec: dict[str, Any]) -> Tool:
+def _wrap(server: _Server, spec: dict[str, Any], taken: set[str]) -> Tool:
     remote = str(spec["name"])
-    local = safe_name(f"{server.name}_{remote}")
+    base = local = safe_name(f"{server.name}_{remote}")
+    count = 1
+    while local in taken:  # "get-item" and "get_item" on one server
+        count += 1
+        local = f"{base}_{count}"
+    taken.add(local)
     signature = _signature(spec.get("inputSchema") or {})
 
     async def call(*args: Any, **kwargs: Any) -> Any:
@@ -348,7 +417,7 @@ def _wrap(server: _Server, spec: dict[str, Any]) -> Tool:
         return _convert(result or {}, local)
 
     call.__name__ = local
-    return Tool(name=local, fn=call, signature=signature, doc=_doc(spec), is_async=True)
+    return Tool(name=local, fn=call, signature=signature, doc=_doc(spec, local), is_async=True)
 
 
 class McpHub:
@@ -371,12 +440,12 @@ async def _open(name: str, spec: dict[str, Any]) -> tuple[_Server, list[Tool]]:
         if isinstance(server, _Stdio):
             await server.start()
         listed = await server.handshake()
-    except ConfigError:
+    except (_RpcError, TimeoutError, ConnectionError, OSError, ValueError, AttributeError, TypeError) as exc:
+        await server.close()  # the last two: a reply that is JSON but not of the right shape
+        raise ConfigError(f"MCP server {name!r} could not be initialised: {exc}") from None
+    except BaseException:  # cancelled, or our own ConfigError
         await server.close()
         raise
-    except (_RpcError, TimeoutError, ConnectionError, OSError, ValueError) as exc:
-        await server.close()
-        raise ConfigError(f"MCP server {name!r} could not be initialised: {exc}") from None
     wanted = spec.get("tools")
     if wanted is not None:
         missing = sorted(set(wanted) - {tool.get("name") for tool in listed})
@@ -384,13 +453,22 @@ async def _open(name: str, spec: dict[str, Any]) -> tuple[_Server, list[Tool]]:
             await server.close()
             raise ConfigError(f"MCP server {name!r} has no tool named {', '.join(missing)}")
         listed = [tool for tool in listed if tool.get("name") in wanted]
-    return server, [_wrap(server, tool) for tool in listed if tool.get("name")]
+    taken: set[str] = set()
+    return server, [_wrap(server, tool, taken) for tool in listed if tool.get("name")]
 
 
 async def connect(specs: dict[str, dict[str, Any]]) -> McpHub:
     """Connect to every server in ``specs`` at once and collect their tools."""
     hub = McpHub()
-    outcomes = await asyncio.gather(*(_open(name, spec) for name, spec in specs.items()), return_exceptions=True)
+    opening = [asyncio.ensure_future(_open(name, spec)) for name, spec in specs.items()]
+    try:
+        outcomes = await asyncio.gather(*opening, return_exceptions=True)
+    except BaseException:
+        # Cancelled. Those still opening clean up after themselves; the others are ours.
+        for outcome in await asyncio.gather(*opening, return_exceptions=True):
+            if not isinstance(outcome, BaseException):
+                await outcome[0].close()
+        raise
     failure: BaseException | None = None
     seen: dict[str, str] = {}
     for name, outcome in zip(specs, outcomes, strict=True):

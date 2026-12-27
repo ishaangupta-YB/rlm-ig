@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import math
 import os
 import shlex
 import tomllib
@@ -17,6 +18,21 @@ PROJECT_FILE = "rlm.toml"
 
 QUIET, NORMAL, VERBOSE = 0, 1, 2
 _VERBOSITY = {"quiet": QUIET, "silent": QUIET, "normal": NORMAL, "verbose": VERBOSE}
+
+
+_WHOLE = ((int,), "a whole number")
+_NUMBER = ((int, float), "a number")
+_FIELD_TYPES: dict[str, tuple[tuple[type, ...], str]] = {
+    **dict.fromkeys(
+        ("max_depth", "max_steps", "max_calls", "max_tokens", "max_parallel", "output_limit", "ask_limit"), _WHOLE
+    ),
+    **dict.fromkeys(("ask_batch", "ask_batch_chars", "verbosity"), _WHOLE),
+    **dict.fromkeys(("max_usd", "timeout", "cell_timeout"), _NUMBER),
+    **dict.fromkeys(("inherit_tools", "passthrough_guard", "trace"), ((bool,), "true or false")),
+    **dict.fromkeys(("providers", "pricing", "mcp"), ((dict,), "a table")),
+    "trace_dir": ((str, os.PathLike), "a path"),
+}
+_OPTIONAL = {"max_calls", "max_tokens", "max_parallel", "ask_limit", "max_usd", "timeout"}
 
 
 def user_config_path() -> Path:
@@ -89,11 +105,26 @@ class Config:
             self.verbosity = _VERBOSITY[self.verbosity]
         if isinstance(self.sandbox, dict):
             self.sandbox = _sandbox_from(self.sandbox)
+        if not isinstance(self.sandbox, SandboxOptions):
+            raise ConfigError(f'sandbox must be a table, for example [sandbox] preset = "docker"; got {self.sandbox!r}')
+        if isinstance(self.cell_timeout, bool) or not isinstance(self.cell_timeout, (int, float)):
+            raise ConfigError(f"cell_timeout must be a number of seconds, got {self.cell_timeout!r}")
         # copy, so `replace()` never edits the sandbox options of the config it was called on
         self.sandbox = dataclasses.replace(self.sandbox, cell_timeout=float(self.cell_timeout))
         self.validate()
 
     def validate(self) -> None:
+        for name, (kinds, wanted) in _FIELD_TYPES.items():
+            value = getattr(self, name)
+            if value is None and name in _OPTIONAL:
+                continue
+            wrong = not isinstance(value, kinds) or (isinstance(value, bool) and bool not in kinds)
+            if wrong or (isinstance(value, float) and not math.isfinite(value)):
+                raise ConfigError(f"{name} must be {wanted}, got {value!r}")
+        for name in ("providers", "pricing", "mcp"):
+            for key, entry in getattr(self, name).items():
+                if not isinstance(entry, dict):
+                    raise ConfigError(f"[{name}.{key}] must be a table, got {entry!r}")
         if self.max_depth < 0:
             raise ConfigError("max_depth cannot be negative")
         if self.max_steps < 1:
@@ -194,7 +225,7 @@ def _read_toml(path: Path) -> dict[str, Any]:
     try:
         with open(path, "rb") as handle:
             return tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except (tomllib.TOMLDecodeError, UnicodeDecodeError) as exc:
         raise ConfigError(f"{path}: {exc}") from exc
 
 

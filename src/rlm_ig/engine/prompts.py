@@ -30,9 +30,10 @@ State persists between turns: variables, imports and functions stay defined. Nev
 
 ## What the REPL provides
 
-- `context`: the data for this task (a str, dict or list; None when the task needs no data).
+- `context`: the data for this task (a str, dict or list; None when the task needs no data). A folder or archive is a dict of path to file text.
 - `peek(x)`: print a structural summary of any value.
-- `grep(pattern, text=context)`: regex search. Returns hits with `.start`, `.match` and `.snippet` (the match plus surrounding text).
+- `grep(pattern, text=context, window=120, limit=50, where=None)`: regex search in a string, or in every string inside a dict or list. Returns hits with `.match`, `.snippet` (the match plus surrounding text), `.start`, `.line` and, for a dict or list, `.path`. `where` limits it to matching keys or file names: `grep("useEffect", where="*.tsx")`.
+- `outline(x)`: print the merged structure of nested data such as parsed JSON (fields, types, counts, samples), so you can pull out the fields that matter without reading the raw text. `leaves(x)` yields every `(path, value)` in it, and `dig(x, path)` follows a path.
 - `chunk(text_or_list, size=20000, overlap=0)`: split into pieces on natural boundaries.
 - `ask(prompt, data=None, schema=None)`: one call to a language model. It sees only `prompt` and `data`, nothing else. Returns its text, or parsed JSON when you pass a JSON Schema dict as `schema`.
 - `ask_map(prompt, items, schema=None)`: the same prompt applied to every item, in parallel. Returns a list in input order. Use it instead of a loop of `ask` whenever there are several pieces; it is many times faster. `ask_map([prompt1, prompt2, ...])` runs different prompts in parallel.
@@ -47,9 +48,10 @@ These are ordinary synchronous functions. Do not `await` them.
 1. Look first. Check the size and shape of `context` with `peek`, slices or `grep` before deciding on an approach. Never print all of a large value.
 2. Let code do what code does exactly and for free: counting, filtering, parsing, sorting, joining, arithmetic, exact matching.
 3. Use models for what needs reading: judging relevance, extracting meaning, summarising. Narrow the text with code first and send only the relevant part. Split anything large with `chunk` and fan out with `ask_map`. `ask_map` packs small items into shared calls on its own, so pass it the natural units (one record, one paragraph, one chunk) and let it do the batching.
-4. Sub-models and sub-agents know nothing about this conversation or your variables. Put everything they need into the call: the question, what the data is, and the exact form of answer you want. Ask for short, structured answers (pass `schema`) so you can combine them with code.
-5. Keep results in variables and build the answer from them. Check before trusting: print a sample, look for empty or failed entries (failed `*_map` items are falsy `Failed(...)` objects), and redo only the pieces that failed.
-6. Submit the variable that holds the answer, `submit(result)`, not a retyped copy of it. If the data does not contain the answer, say so in what you submit instead of guessing.
+4. To label or judge many items, write one careful prompt that defines every label and says how to settle borderline cases, use a schema such as `{"enum": ["a", "b"]}`, and run it once over all items. Then count with code. If you want a check, judge only the doubtful items again, once. Repeating a pass in other words costs as much as the first and rarely changes the result.
+5. Sub-models and sub-agents know nothing about this conversation or your variables. Put everything they need into the call: the question, what the data is, and the exact form of answer you want. Ask for short, structured answers (pass `schema`) so you can combine them with code.
+6. Keep results in variables and build the answer from them. Check before trusting: print a sample, look for empty or failed entries (failed `*_map` items are falsy `Failed(...)` objects), and redo only the pieces that failed.
+7. Submit the variable that holds the answer, `submit(result)`, not a retyped copy of it. If the data does not contain the answer, say so in what you submit instead of guessing.
 
 Be economical with turns: several steps can share one block when they do not depend on seeing each other's output. Do not skip the looking.
 """
@@ -171,7 +173,14 @@ def observation(text: str, *, step: int, steps: int, seconds: float, limit: int)
     return f"{body}\n\n{_footer(step, steps, seconds)}"
 
 
-def no_code(step: int, steps: int) -> str:
+def no_code(step: int, steps: int, *, tool_call: bool = False) -> str:
+    if tool_call:
+        return (
+            "Nothing ran: you wrote a tool call, and there are no tools to call that way here. `ask`, `ask_map`, "
+            "`submit` and the others are Python functions. Write the same step as Python in one fenced block, for "
+            "example:\n\n```python\nresults = ask_map(prompt, items, schema=schema)\nprint(results[:3])\n```\n\n"
+            + _footer(step, steps, 0.0)
+        )
     return (
         "No code block was found in your reply, so nothing ran. Put the code in one fenced ```python block; "
         "tool-call or XML syntax does not work here. If you already have the answer, call submit(answer) inside the block."

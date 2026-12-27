@@ -19,6 +19,7 @@ import asyncio
 import base64
 import builtins
 import collections
+import fnmatch
 import inspect
 import io
 import itertools
@@ -140,6 +141,26 @@ def as_text(value):
     if isinstance(value, str):
         return value
     return json.dumps(jsonable(value), ensure_ascii=False)
+
+
+def text_size(value):
+    """``len(as_text(value))``, by the fast road when there is one.
+
+    Runs on the whole context at every start. For plain nested data the C
+    encoder is several times faster than ``jsonable`` and gives the same text.
+    """
+    if value is None:
+        return 0
+    if isinstance(value, str):
+        return len(value)
+    try:
+        return len(json.dumps(value, ensure_ascii=False, default=jsonable))
+    except (TypeError, ValueError, RecursionError):
+        pass
+    try:
+        return len(as_text(value))
+    except (TypeError, ValueError, RecursionError):
+        return len(brief(value))
 
 
 # --------------------------------------------------------------------------
@@ -290,6 +311,368 @@ def _size(value):
         return None
 
 
+# --------------------------------------------------------------------------
+# nested data: outline, leaves, dig
+# --------------------------------------------------------------------------
+
+# A dict with more keys than this whose values all look alike is treated as a
+# table keyed by data (ids, names, dates), not as a record with fields.
+_MAP_KEYS = 25
+_OUTLINE_NODES = 100000
+_OUTLINE_DEPTH = 100
+_JSON_SAMPLE_CHARS = 4000000
+
+
+class _Context:
+    """Default of helpers that mean ``context`` when called without a value.
+
+    ``None`` would be the wrong default: ``leaves(record.get("x"))`` must not
+    silently walk everything when the record has no ``x``.
+    """
+
+    def __repr__(self):
+        return "context"
+
+
+_CONTEXT = _Context()
+
+
+def _looks_like_json(text):
+    head = text[:200].lstrip()
+    if head[:1] not in ("{", "["):
+        return False
+    tail = text[-200:].rstrip()
+    return tail[-1:] == ("}" if head[0] == "{" else "]")
+
+
+def _looks_like_json_lines(text):
+    first, newline, rest = text[:20000].partition("\n")
+    if not newline or not rest.strip() or not _looks_like_json(first.strip()):
+        return False
+    try:
+        json.loads(first)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _children(path, node):
+    for key, item in node.items() if isinstance(node, dict) else enumerate(node):
+        yield path + (key,), item
+
+
+def leaves(value=_CONTEXT):
+    """Every scalar inside nested dicts and lists, as ``(path, value)`` pairs.
+
+    ``path`` is a tuple of keys and indexes that ``dig`` accepts. Walks
+    ``context`` when called without an argument. Lazy, so it can be filtered
+    or stopped early on data of any size.
+    """
+    if value is _CONTEXT:
+        value = _NS.get("context")
+    if not isinstance(value, (dict, list, tuple)):
+        yield (), value
+        return
+    # An explicit stack, because data can nest deeper than Python can recurse.
+    # ``open_ids`` holds the containers being walked, to step over a cycle.
+    stack, open_ids = [(id(value), _children((), value))], {id(value)}
+    while stack:
+        for path, node in stack[-1][1]:
+            if not isinstance(node, (dict, list, tuple)):
+                yield path, node
+            elif id(node) not in open_ids:
+                open_ids.add(id(node))
+                stack.append((id(node), _children(path, node)))
+                break
+        else:
+            open_ids.discard(stack.pop()[0])
+
+
+def dig(value, path, default=None):
+    """The value at ``path`` (as produced by ``leaves`` and ``grep``), or ``default``."""
+    if isinstance(path, str):
+        raise TypeError("dig() takes a tuple of keys and indexes, e.g. ('rows', 0, 'name'); got the str %r" % path)
+    for step in path:
+        if isinstance(value, str):  # an index into text is never what a path means
+            return default
+        try:
+            value = value[step]
+        except (KeyError, IndexError, TypeError):
+            return default
+    return value
+
+
+def _path_text(path):
+    out = ""
+    for step in path:
+        if step == "*" or isinstance(step, int):
+            out += "[%s]" % step
+        elif isinstance(step, str) and step.isidentifier():
+            out += ("." if out else "") + step
+        else:
+            out += "[%s]" % _clip(_key_text(step), 90)
+    return out or "(top)"
+
+
+class _Shape:
+    """What was seen at one place in the structure, merged over list items."""
+
+    __slots__ = ("kinds", "chars", "samples", "fields", "items", "count", "sizes", "cut", "values")
+
+    def __init__(self):
+        self.kinds = collections.Counter()
+        self.chars = 0
+        self.samples = []
+        self.fields = {}
+        self.items = None
+        self.count = 0
+        self.sizes = None  # (smallest, largest, how many)
+        self.cut = 0  # records whose later fields were not looked at
+        self.values = collections.Counter()  # short strings and how often; None once there are many
+
+
+def _keyed_by_data(value):
+    if len(value) <= _MAP_KEYS:
+        return False
+    return len({type(v) for v in itertools.islice(value.values(), 200)}) == 1
+
+
+def _scalar_text(value):
+    """``str(value)`` for a leaf, whatever it is and however large."""
+    if isinstance(value, str):
+        return value
+    try:
+        return str(value) if isinstance(value, (int, float)) else brief(value)
+    except ValueError:  # Python refuses to print integers with thousands of digits
+        return "<int, %d bits>" % value.bit_length()
+
+
+def _merge_shape(shape, value, allow, state, weight=1.0, depth=0):
+    """Add ``value`` to ``shape``, looking at no more than about ``allow`` values.
+
+    Every part gets a fair share of what is left, and a list too long for its
+    share is sampled evenly. Going straight through instead would spend
+    everything on the start of the first long list. ``weight`` is how many
+    values each one looked at stands for, so that sizes stay comparable.
+    Returns ``(values looked at, characters of leaf data)``.
+    """
+    shape.count += 1
+    used, total = 1, 0
+    if isinstance(value, (dict, list, tuple)):
+        is_dict = isinstance(value, dict)
+        table = is_dict and _keyed_by_data(value)
+        shape.kinds["map" if table else "object" if is_dict else "list"] += 1
+        size = len(value)
+        if table or not is_dict:
+            low, high, seen = shape.sizes or (size, size, 0)
+            shape.sizes = (min(low, size), max(high, size), seen + 1)
+        if size and depth >= _OUTLINE_DEPTH:  # absurdly deep, or it contains itself
+            shape.cut += 1
+            state["sampled"] = True
+            return used, total
+        floor, entries = 1, value.items() if is_dict else enumerate(value)
+        if (table or not is_dict) and size > allow:
+            # A useful share for some items beats a glance at every item. The
+            # golden ratio spreads the picks without falling in step with a
+            # pattern in the data, such as alternating question and answer.
+            floor, picks = 40, max(allow // 40, min(allow, 10))
+            if table:
+                entries = itertools.islice(entries, 0, None, -(-size // picks))
+            else:
+                entries = ((n, value[int(n * 0.6180339887498949 % 1 * size)]) for n in range(picks))
+            weight *= size / picks
+            size = picks
+            state["sampled"] = True
+        for i, (key, item) in enumerate(entries):
+            if used >= allow and i:
+                shape.cut += 1
+                state["sampled"] = True
+                break
+            if table or not is_dict:
+                child = shape.items = shape.items or _Shape()
+            else:
+                child = shape.fields.get(key)
+                if child is None:
+                    child = shape.fields[key] = _Shape()
+            share = max(floor, (allow - used) // (size - i))
+            seen, chars = _merge_shape(child, item, min(share, max(1, allow - used)), state, weight, depth + 1)
+            used += seen
+            total += chars
+    else:
+        if isinstance(value, str):
+            kind = "str holding JSON" if len(value) > 40 and _looks_like_json(value) else "str"
+            total = len(value) * weight
+        elif value is None:
+            kind = "null"
+        else:
+            kind, total = type(value).__name__, len(_scalar_text(value)) * weight
+        shape.kinds[kind] += 1
+        if shape.values is not None and value is not None:
+            if isinstance(value, str) and len(value) <= 40 and (value in shape.values or len(shape.values) < 12):
+                shape.values[value] += 1
+            else:
+                shape.values = None
+        if len(shape.samples) < 3 and value is not None and value != "":
+            shown = _clip(repr(value[:80]) if isinstance(value, str) else _scalar_text(value), 60)
+            if shown not in shape.samples:
+                shape.samples.append(shown)
+    shape.chars += total
+    return used, total
+
+
+def _shape_lines(shape, label, depth, max_depth, total, out, limit):
+    if len(out) >= limit:
+        return
+    kinds = [k for k in shape.kinds if k != "map"]
+    if shape.kinds["map"]:
+        kinds.append("map keyed by data")
+    text = "%s%s: %s" % ("  " * (depth + 1), label, " | ".join(kinds))
+    if shape.sizes:
+        low, high, seen = shape.sizes
+        size = format(low, ",") if low == high else "%s-%s" % (format(low, ","), format(high, ","))
+        text += ", %s item%s" % (size, "" if high == 1 else "s") + (" each" if seen > 1 else "")
+    if shape.count > 1 and not shape.sizes:
+        text += " x%s" % format(shape.count, ",")
+    if total and shape.chars >= 1000:
+        text += " (%s chars, %d%%)" % (format(round(shape.chars), ","), round(100 * shape.chars / total))
+    if shape.samples and not shape.fields and shape.items is None:
+        if shape.values and sum(shape.values.values()) >= 2 * len(shape.values):  # a category, not free text
+            text += "  one of " + ", ".join("%r x%s" % (v, format(n, ",")) for v, n in shape.values.most_common())
+        else:
+            text += "  e.g. " + ", ".join(shape.samples[:2])
+    out.append(text)
+    if (shape.fields or shape.items is not None) and depth >= max_depth:
+        out[-1] += "  ... deeper levels not shown"
+        return
+    for i, (key, child) in enumerate(shape.fields.items()):
+        if i >= 40:
+            out.append("%s... %d more fields" % ("  " * (depth + 2), len(shape.fields) - 40))
+            break
+        shown = key if isinstance(key, str) and key.isidentifier() and len(key) <= 60 else _clip(_key_text(key), 60)
+        if child.count < shape.kinds["object"] - shape.cut:
+            shown += "?"
+        _shape_lines(child, shown, depth + 1, max_depth, total, out, limit)
+    if shape.items is not None:
+        _shape_lines(shape.items, "[*]", depth + 1, max_depth, total, out, limit)
+
+
+def _key_text(key):
+    return repr(key[:200]) if isinstance(key, str) else brief(key, 200)
+
+
+def _outline_text(value, depth=None, limit=80):
+    shape, state = _Shape(), {"sampled": False}
+    seen, _ = _merge_shape(shape, value, _OUTLINE_NODES, state)
+    # As deep as fits: what matters in exported JSON often sits ten levels down.
+    out = []
+    for level in range(2, 40) if depth is None else (depth,):
+        lines = []
+        _shape_lines(shape, "(top)", -1, level, shape.chars, lines, limit)
+        if out and (len(lines) >= limit or lines == out):
+            break
+        out = lines
+    if len(out) >= limit or any(line.endswith("deeper levels not shown") for line in out):
+        out.append("  ... (more; outline() a part of it)")
+    if state["sampled"]:
+        out.append(
+            "  (from a sample of %s values: `x` counts are of the sample, chars are estimates)" % format(seen, ",")
+        )
+    return "\n".join(out)
+
+
+def outline(value=_CONTEXT, depth=None):
+    """Print the merged structure of nested data (``context`` by default).
+
+    List items are folded together, so ten thousand records print as one.
+    Each line shows the types seen, how often, how many characters of actual
+    data sit below it, and a sample. ``name?`` is a field some items lack.
+    It goes as deep as fits on a page unless ``depth`` says otherwise.
+    """
+    if value is _CONTEXT:
+        value = _NS.get("context")
+    if _is_file_map(value):
+        print(_describe_files(value, "value"))
+        return
+    print(_outline_text(value, depth))
+
+
+def _structure_lines(value):
+    """Structure for ``describe``, only where the one-level summary hides something."""
+    sample = value.values() if isinstance(value, dict) else value
+    if not any(isinstance(v, (dict, list, tuple)) for v in itertools.islice(sample, 50)):
+        return []
+    text = _outline_text(value, None, 45)
+    return ["  structure (merged over items; % is the share of all data characters):", text]
+
+
+# --------------------------------------------------------------------------
+# files: a dict of path -> text, which is how directories and archives load
+# --------------------------------------------------------------------------
+
+
+# Without a folder in front, "db.host" and "page.title" are settings, not files,
+# so a bare name counts only with an extension that files really have.
+_BARE_FILE = re.compile(
+    r"[^/\\]+\.(txt|md|rst|log|csv|tsv|json|jsonl|ndjson|ya?ml|toml|ini|cfg|conf|env|lock|xml|html?|css|scss|svg|sql|"
+    r"py|pyi|ipynb|[cm]?[jt]sx?|vue|svelte|rs|go|java|kt|swift|c|cc|cpp|h|hpp|cs|rb|php|pl|r|lua|scala|sh|bash|ps1|bat|"
+    r"proto|graphql|tf|gradle|tex|diff|patch|srt|vtt|eml)$",
+    re.IGNORECASE,
+)
+_NESTED_FILE = re.compile(r".*[/\\][^/\\]*\.\w{1,12}$", re.DOTALL)
+
+
+def _is_file_map(value):
+    if not isinstance(value, dict) or not value:
+        return False
+    named = 0
+    for key, item in itertools.islice(value.items(), 200):
+        if not isinstance(key, str) or not isinstance(item, str) or len(key) > 1000:
+            return False
+        named += (_NESTED_FILE.match(key) or _BARE_FILE.match(key)) is not None
+    return named * 2 > min(len(value), 200)
+
+
+def _describe_files(files, name):
+    total = sum(len(t) for t in files.values())
+    lines = ["%s: dict of %s files (path -> text), %s chars" % (name, format(len(files), ","), format(total, ","))]
+    kinds, folders = {}, {}
+    for path, text in files.items():
+        base = path.rsplit("/", 1)[-1]
+        kind = "." + base.rsplit(".", 1)[1].lower() if "." in base else base
+        parts = path.split("/")
+        for table, key in ((kinds, kind), (folders, "/".join(parts[: min(2, len(parts) - 1)]) or ".")):
+            row = table.setdefault(key, [0, 0])
+            row[0] += 1
+            row[1] += len(text)
+    for title, table, keep in (("types", kinds, 14), ("folders", folders, 24)):
+        rows = sorted(table.items(), key=lambda kv: -kv[1][1])
+        shown = ", ".join("%s x%d (%s)" % (k, n, format(c, ",")) for k, (n, c) in rows[:keep])
+        lines.append("  %s: %s%s" % (title, shown, ", +%d more" % (len(rows) - keep) if len(rows) > keep else ""))
+    if len(files) <= 60:
+        lines.append("  files: " + ", ".join("%s (%s)" % (p, format(len(t), ",")) for p, t in files.items()))
+    else:
+        big = sorted(files.items(), key=lambda kv: -len(kv[1]))[:12]
+        lines.append("  largest: " + ", ".join("%s (%s)" % (p, format(len(t), ",")) for p, t in big))
+        top = [p for p in files if "/" not in p][:20]
+        if top:
+            lines.append("  top level: " + ", ".join(top))
+    parsed, room = [], _JSON_SAMPLE_CHARS
+    data = [p for p in files if p.lower().endswith(".json")]
+    if len(data) * 2 > len(files):
+        for path in data[:20]:
+            if len(files[path]) <= room:  # this runs at every start, so parse only a little
+                room -= len(files[path])
+                try:
+                    parsed.append(json.loads(files[path]))
+                except (ValueError, RecursionError):
+                    pass
+    if parsed:
+        lines.append("  the .json files are text; json.loads(%s[path]) gives this structure" % name)
+        lines.append("  (merged over %d of %d files; %% is the share of data characters):" % (len(parsed), len(data)))
+        lines.append(_outline_text(parsed, None, 45))
+    return "\n".join(lines)
+
+
 def describe(value, name="context"):
     """A compact structural summary of a value, safe for any size."""
     lines = []
@@ -300,9 +683,10 @@ def describe(value, name="context"):
         n = len(value)
         lines.append("%s: str, %s chars, %s lines" % (name, format(n, ","), format(value.count("\n") + 1, ",")))
         hints = []
-        probe = value[:4000].lstrip()
-        if probe[:1] in "{[":
-            hints.append("looks like JSON (try json.loads)")
+        if _looks_like_json_lines(value):
+            hints.append("looks like JSON Lines (json.loads each line, then outline() the list)")
+        elif _looks_like_json(value):
+            hints.append("looks like JSON (json.loads it, then outline() the result)")
         if re.search(r"^#{1,6} ", value[:20000], re.M):
             hints.append("has markdown headings")
         first = value[:2000].split("\n", 1)[0]
@@ -317,6 +701,8 @@ def describe(value, name="context"):
             lines.append("  ends:   " + repr(value[-300:]))
         return "\n".join(lines)
     if isinstance(value, dict):
+        if _is_file_map(value):
+            return _describe_files(value, name)
         lines.append("%s: dict, %d keys" % (name, len(value)))
         for i, (k, v) in enumerate(value.items()):
             if i >= 40:
@@ -324,8 +710,8 @@ def describe(value, name="context"):
                 break
             size = _size(v)
             meta = type(v).__name__ + ("" if size is None else ", len %s" % format(size, ","))
-            lines.append("  [%r] (%s): %s" % (k, meta, _clip(brief(v, 160), 160)))
-        return "\n".join(lines)
+            lines.append("  [%s] (%s): %s" % (_clip(_key_text(k), 90), meta, _clip(brief(v, 160), 160)))
+        return "\n".join(lines + _structure_lines(value))
     if isinstance(value, (list, tuple)):
         lines.append("%s: %s, %s items" % (name, kind, format(len(value), ",")))
         kinds = collections.Counter(type(v).__name__ for v in itertools.islice(value, 2000))
@@ -340,7 +726,7 @@ def describe(value, name="context"):
             lines.append("  ...")
         if len(value) > 3:
             lines.append("  [%d]: %s" % (len(value) - 1, _clip(brief(value[-1], 300), 300)))
-        return "\n".join(lines)
+        return "\n".join(lines + _structure_lines(value))
     size = _size(value)
     shape = getattr(value, "shape", None)
     lines.append(
@@ -401,26 +787,73 @@ def chunk(text, size=20000, overlap=0, sep=None):
     return pieces
 
 
-Hit = collections.namedtuple("Hit", "start end match snippet")
+class Hit(collections.namedtuple("Hit", "start end match snippet")):
+    """One ``grep`` match. ``path`` and ``line`` say where it is.
+
+    Still a four-field tuple, so unpacking and indexing keep working.
+    """
+
+    path = ()
+    line = 0
+
+    def __repr__(self):
+        where = _path_text(self.path) + ", " if self.path else ""
+        return "Hit(%sline %d, match=%r, snippet=%r)" % (where, self.line, self.match, self.snippet)
 
 
-def grep(pattern, text=None, window=120, limit=50, flags=re.IGNORECASE):
+def _texts(value, keep):
+    """``(path, text)`` for every string in ``value`` whose path passes ``keep``."""
+    if isinstance(value, str):
+        yield (), value
+        return
+    for path, leaf in leaves(value):
+        if isinstance(leaf, bool) or leaf is None:
+            continue
+        if keep is None or keep(path):
+            yield path, _scalar_text(leaf)
+
+
+def _path_filter(where):
+    if where is None:
+        return None
+    globs = [where] if isinstance(where, str) else list(where)
+    rules = [re.compile(fnmatch.translate(g), re.IGNORECASE).match for g in globs]
+
+    def keep(path):
+        names = [str(p) for p in path if not isinstance(p, int)]
+        names += [n.rsplit("/", 1)[-1] for n in names if "/" in n]
+        return any(rule(n) for rule in rules for n in names)
+
+    return keep
+
+
+def grep(pattern, text=None, window=120, limit=50, flags=re.IGNORECASE, where=None):
     """Regex search returning up to ``limit`` hits with surrounding text.
 
-    Each hit is ``Hit(start, end, match, snippet)`` where ``snippet`` includes
-    ``window`` characters on each side. Searches ``context`` when ``text`` is
-    omitted.
+    Each hit has ``.match``, ``.snippet`` (the match with ``window``
+    characters on each side), ``.start``, ``.end`` and ``.line``. Searches
+    ``context`` when ``text`` is omitted. In a dict or list every string and
+    number inside is searched and ``.path`` tells where the hit is; pass
+    ``where`` (a glob or a list of globs, such as ``"*.ts"`` or ``"prompt"``)
+    to search only under matching keys or file names.
     """
     if text is None:
         text = _NS.get("context")
-    if not isinstance(text, str):
-        raise TypeError("grep() searches a str; got %s. Pass text=... explicitly." % type(text).__name__)
+    if not isinstance(text, (str, dict, list, tuple)):
+        raise TypeError("grep() searches a str, dict or list; got %s" % type(text).__name__)
+    rule = re.compile(pattern, flags)
     hits = []
-    for m in re.finditer(pattern, text, flags):
-        a, b = max(0, m.start() - window), min(len(text), m.end() + window)
-        hits.append(Hit(m.start(), m.end(), m.group(0), text[a:b]))
-        if len(hits) >= limit:
-            break
+    for path, body in _texts(text, _path_filter(where)):
+        line, seen = 1, 0
+        for m in rule.finditer(body):
+            a, b = max(0, m.start() - window), min(len(body), m.end() + window)
+            hit = Hit(m.start(), m.end(), m.group(0), body[a:b])
+            line += body.count("\n", seen, m.start())
+            seen = m.start()
+            hit.path, hit.line = path, line
+            hits.append(hit)
+            if len(hits) >= limit:
+                return hits
     return hits
 
 
@@ -494,6 +927,15 @@ def ask(prompt, data=None, *, schema=None):
     )
 
 
+def _check_items(name, items):
+    """Refuse things that iterate into nonsense: one model call per character, or per key."""
+    if isinstance(items, (str, bytes, bytearray)):
+        raise TypeError("%s() needs a list of items, got one %s; split it with chunk()" % (name, type(items).__name__))
+    if isinstance(items, dict):
+        raise TypeError("%s() needs a list of items, got a dict; pass list(d.items()) or list(d.values())" % name)
+    return items
+
+
 def ask_map(prompt, items=None, *, schema=None):
     """Run ``ask`` over many items in parallel; results keep the input order.
 
@@ -503,10 +945,10 @@ def ask_map(prompt, items=None, *, schema=None):
     if items is None:
         if isinstance(prompt, str):
             raise TypeError("ask_map(prompt, items) needs items, or pass a list of prompts")
-        jobs = [{"prompt": as_text(p), "data": None} for p in prompt]
+        jobs = [{"prompt": as_text(p), "data": None} for p in _check_items("ask_map", prompt)]
     else:
         text = as_text(prompt)
-        jobs = [{"prompt": text, "data": as_text(item)} for item in items]
+        jobs = [{"prompt": text, "data": as_text(item)} for item in _check_items("ask_map", items)]
     if not jobs:
         return []
     return host_call("ask_map", jobs=jobs, schema=_check_schema(schema))
@@ -548,7 +990,7 @@ def delegate(task, data=None, *, schema=None, tools=None, whole=False):
 def delegate_map(task, items, *, schema=None, tools=None):
     """Run one sub-agent per item in parallel; results keep the input order."""
     names, sources = _split_tools(tools)
-    items = [jsonable(item) for item in items]
+    items = [jsonable(item) for item in _check_items("delegate_map", items)]
     if not items:
         return []
     return host_call(
@@ -578,9 +1020,25 @@ def _make_tool(meta):
 # --------------------------------------------------------------------------
 
 _CELLS = itertools.count(1)
-_DEFS = {}
+_DEFS = {}  # name -> source of what def, class or a class factory bound to it
+_DEF_SITES = {}  # name -> (file, line), only for a def inside an if, try or with
+_IMPORTS = {}  # import statement -> the name it binds (None for a star import)
 _LOOP = None
 _BASELINE = set()
+
+# True only while code from a cell runs. An interrupt that comes later must not
+# hit the code that reports the result, or the host would never get one.
+_INTERRUPTIBLE = False
+
+
+def _on_sigint(signum, frame):
+    if _INTERRUPTIBLE:
+        raise KeyboardInterrupt
+
+
+def _interruptible(on):
+    global _INTERRUPTIBLE
+    _INTERRUPTIBLE = on
 
 
 def _show(value):
@@ -603,14 +1061,97 @@ def _format_error(exc):
     return "".join(parts).rstrip()
 
 
-def _remember_defs(tree, code):
-    for node in tree.body:
+# Calls whose result is a class, worth replaying when assigned to a name.
+_CLASS_FACTORIES = {"namedtuple", "NamedTuple", "TypedDict", "make_dataclass", "Enum", "IntEnum", "StrEnum", "Flag"}
+_FUTURE_ANNOTATIONS = "from __future__ import annotations\n"
+
+
+def _module_level(body, nested=False):
+    """``(statement, nested)`` for everything that binds names in the namespace."""
+    for node in body:
+        yield node, nested
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            source = ast.get_source_segment(code, node)
-            if source:
-                first = min([node.lineno] + [d.lineno for d in node.decorator_list])
-                lines = code.splitlines()
-                _DEFS[node.name] = "\n".join(lines[first - 1 : node.end_lineno])
+            continue
+        for part in ("body", "orelse", "finalbody"):
+            for item in _module_level(getattr(node, part, None) or [], True):
+                yield item
+        for handler in getattr(node, "handlers", None) or []:
+            for item in _module_level(handler.body, True):
+                yield item
+
+
+def _import_statements(node):
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            text = "import " + alias.name + (" as " + alias.asname if alias.asname else "")
+            yield text, alias.asname or alias.name.split(".")[0]
+    elif not node.level and node.module != "__future__":
+        for alias in node.names:
+            text = "from %s import %s" % (node.module, alias.name) + (" as " + alias.asname if alias.asname else "")
+            yield text, None if alias.name == "*" else alias.asname or alias.name
+
+
+def _forget_def(name):
+    _DEFS.pop(name, None)
+    _DEF_SITES.pop(name, None)
+
+
+def _remember_defs(tree, code, filename):
+    """Note the source of imports, functions and classes, so a session can replay them."""
+    # The same line breaks as the parser: str.splitlines knows several more.
+    lines = code.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    nodes = list(_module_level(tree.body))
+    postponed = any(
+        isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+        for n, _ in nodes
+    )
+    defined = {}
+    for node, nested in nodes:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            for text, name in _import_statements(node):
+                _IMPORTS.pop(text, None)
+                _IMPORTS[text] = name
+                _forget_def(name)
+            continue
+        site = None
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name, first = node.name, min([node.lineno] + [d.lineno for d in node.decorator_list])
+            site = (filename, first) if nested else None
+        elif isinstance(node, ast.Assign):
+            names = [n.id for target in node.targets for n in ast.walk(target) if isinstance(n, ast.Name)]
+            for name in names:
+                _forget_def(name)  # whatever the name meant before, it no longer does
+            func = node.value.func if isinstance(node.value, ast.Call) else None
+            called = getattr(func, "id", None) or getattr(func, "attr", None)
+            if nested or len(names) != 1 or called not in _CLASS_FACTORIES:
+                continue
+            name, first = names[0], node.lineno
+        else:
+            continue
+        defined.setdefault(name, []).append(nested)
+        source = "\n".join(lines[first - 1 : node.end_lineno])
+        if nested:  # keep the indentation: the body may hold multi-line strings
+            source = "if True:\n" + source
+        _DEFS[name] = (_FUTURE_ANNOTATIONS if postponed else "") + source
+        _DEF_SITES.pop(name, None)
+        if site:
+            _DEF_SITES[name] = site
+    for name, places in defined.items():
+        if len(places) > 1 and any(places):  # one per branch: no telling which one ran
+            _forget_def(name)
+
+
+def _run_async(coroutine):
+    task = _LOOP.create_task(coroutine)
+    try:
+        _interruptible(True)
+        _LOOP.run_until_complete(task)
+    finally:
+        _interruptible(False)
+        if not task.done():
+            # Interrupted. Left alone, it would resume inside the next cell that awaits.
+            task.cancel()
+            _LOOP.run_until_complete(asyncio.wait([task], timeout=1))
 
 
 def run_cell(code, capture):
@@ -621,7 +1162,7 @@ def run_cell(code, capture):
     outcome = {"error": None, "submitted": False, "value": None, "interrupted": False}
     try:
         tree = ast.parse(code, filename)
-        _remember_defs(tree, code)
+        _remember_defs(tree, code, filename)
         if tree.body and isinstance(tree.body[-1], ast.Expr):
             last = tree.body[-1]
             shown = ast.Expr(ast.Call(ast.Name("__rlm_show__", ast.Load()), [last.value], []))
@@ -631,9 +1172,13 @@ def run_cell(code, capture):
         if compiled.co_flags & inspect.CO_COROUTINE:
             if _LOOP is None:
                 _LOOP = asyncio.new_event_loop()
-            _LOOP.run_until_complete(eval(compiled, _NS))
+            _run_async(eval(compiled, _NS))
         else:
-            exec(compiled, _NS)
+            try:
+                _interruptible(True)
+                exec(compiled, _NS)
+            finally:
+                _interruptible(False)
     except _Submit as done:
         value = done.value
         if callable(value) or isinstance(value, types.ModuleType):
@@ -685,42 +1230,103 @@ def inventory():
     return rows
 
 
+class _CannotSave(Exception):
+    pass
+
+
+class _Pickler(pickle.Pickler):
+    """Refuses what would pickle by name but have nothing behind the name later."""
+
+    def __init__(self, file, known):
+        super().__init__(file, protocol=4)
+        self._known = known
+
+    def reducer_override(self, obj):
+        if getattr(obj, "__module__", None) == "__main__":
+            name = getattr(obj, "__qualname__", None)  # classes and functions have one, instances do not
+            if isinstance(name, str) and name.split(".")[0] not in self._known:
+                raise _CannotSave("uses %s, whose source is not known" % name)
+        return NotImplemented
+
+
+def _comes_from_def(name, value):
+    if name not in _DEFS or not callable(value):
+        return False
+    site = _DEF_SITES.get(name)
+    if site is None:
+        return True
+    # A def under an if or except may not be the one that ran.
+    code = getattr(inspect.unwrap(value), "__code__", None)
+    if code is not None:
+        return (code.co_filename, code.co_firstlineno) == site
+    return getattr(value, "__module__", None) == "__main__"
+
+
 def snapshot(max_bytes):
-    saved, skipped, defs = {}, {}, {}
-    for name, value in _user_names():
-        if name in _DEFS and callable(value):
-            defs[name] = _DEFS[name]
+    saved, skipped = {}, {}
+    names = dict(_user_names())
+    defs = {name: _DEFS[name] for name, value in names.items() if _comes_from_def(name, value)}
+    known = _BASELINE.union(defs)
+    for name, value in names.items():
+        if name in defs:
             continue
+        buffer = io.BytesIO()
         try:
-            blob = pickle.dumps(value, protocol=4)
+            _Pickler(buffer, known).dump(value)
+        except _CannotSave as exc:
+            skipped[name] = str(exc)
+            continue
         except Exception as exc:
             skipped[name] = "not picklable (%s)" % type(exc).__name__
             continue
-        if len(blob) > max_bytes:
-            skipped[name] = "too large (%s bytes)" % format(len(blob), ",")
+        if buffer.tell() > max_bytes:
+            skipped[name] = "too large (%s bytes)" % format(buffer.tell(), ",")
             continue
-        saved[name] = base64.b64encode(blob).decode("ascii")
-    return {"vars": saved, "defs": defs, "skipped": skipped}
+        saved[name] = base64.b64encode(buffer.getvalue()).decode("ascii")
+    imports = [[text, name] for text, name in _IMPORTS.items() if name is None or name in _NS]
+    return {"vars": saved, "defs": defs, "imports": imports, "skipped": skipped}
 
 
 def restore(state):
+    """Put a snapshot back. Returns ``{name: reason}`` for what could not be."""
     failed = {}
-    for name, source in (state.get("defs") or {}).items():
+    for text, name in state.get("imports") or []:
         try:
-            filename = "<restored %s>" % name
-            linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
-            exec(compile(source, filename, "exec"), _NS)
-            _DEFS[name] = source
+            exec(compile(text, "<restored import>", "exec"), _NS)
+            _IMPORTS[text] = name
         except Exception as exc:
-            failed[name] = "%s: %s" % (type(exc).__name__, exc)
-    for name, blob in (state.get("vars") or {}).items():
-        try:
+            failed[name or text] = "%s: %s" % (type(exc).__name__, exc)
+
+    def load(name, source, blob):
+        if source is None:
             _NS[name] = pickle.loads(base64.b64decode(blob))
-        except Exception as exc:
-            failed[name] = "%s: %s" % (type(exc).__name__, exc)
+            return
+        filename = "<restored %s>" % name
+        linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+        exec(compile(source, filename, "exec"), _NS)
+        _DEFS[name] = source
+
+    # A default argument may need a variable, a variable may need a class, a
+    # class may need another class: go round until nothing more succeeds.
+    pending = [(name, None, blob) for name, blob in (state.get("vars") or {}).items()]
+    pending += [(name, source, None) for name, source in (state.get("defs") or {}).items()]
+    while pending:
+        left = []
+        for item in pending:
+            try:
+                load(*item)
+                failed.pop(item[0], None)
+            except Exception as exc:
+                failed[item[0]] = "%s: %s" % (type(exc).__name__, exc)
+                left.append(item)
+        if len(left) == len(pending):
+            break
+        pending = left
     return failed
 
 
+# --------------------------------------------------------------------------
+# main loop
 # --------------------------------------------------------------------------
 # main loop
 # --------------------------------------------------------------------------
@@ -774,6 +1380,7 @@ _PUMPING = []
 
 
 def _apply_limits(config):
+    """Returns the problems met, because a limit that is not there must not look as if it were."""
     memory_mb = config.get("memory_mb")
     if memory_mb:
         try:
@@ -781,8 +1388,9 @@ def _apply_limits(config):
 
             limit = int(memory_mb) * 1024 * 1024
             resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
-        except Exception:
-            pass
+        except Exception as exc:
+            return ["the memory limit of %s MB is not in force on this system (%s)" % (memory_mb, exc)]
+    return []
 
 
 def main():
@@ -816,7 +1424,7 @@ def main():
         pass
     sys.stdout = sys.stderr = capture
 
-    _apply_limits(config)
+    problems = _apply_limits(config)
 
     module = types.ModuleType("__main__")
     sys.modules["__main__"] = module
@@ -833,6 +1441,10 @@ def main():
         peek=peek,
         chunk=chunk,
         grep=grep,
+        outline=outline,
+        leaves=leaves,
+        dig=dig,
+        Hit=Hit,
         Failed=Failed,
         SubcallError=SubcallError,
         BudgetExceeded=BudgetExceeded,
@@ -842,13 +1454,12 @@ def main():
     for meta in init.get("tools") or []:
         _NS[meta["name"]] = _make_tool(meta)
         _TOOL_NAMES.add(meta["name"])
-    problems = []
     for i, source in enumerate(init.get("helpers") or []):
         try:
             filename = "<helper %d>" % (i + 1)
             linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
             tree = ast.parse(source, filename)
-            _remember_defs(tree, source)
+            _remember_defs(tree, source, filename)
             exec(compile(tree, filename, "exec"), _NS)
         except Exception as exc:
             problems.append("helper %d failed to load: %s: %s" % (i + 1, type(exc).__name__, exc))
@@ -884,7 +1495,7 @@ def main():
         {
             "op": "ready",
             "summary": describe(_NS.get("context")),
-            "size": len(as_text(_NS.get("context"))) if _NS.get("context") is not None else 0,
+            "size": text_size(_NS.get("context")),
             "python": "%d.%d.%d" % sys.version_info[:3],
             "helpers": helper_names,
             "problems": problems,
@@ -915,7 +1526,7 @@ def main():
                         "op": "context",
                         "id": msg.get("id"),
                         "summary": describe(value),
-                        "size": len(as_text(value)) if value is not None else 0,
+                        "size": text_size(value),
                     }
                 )
             elif op == "describe":
@@ -925,7 +1536,7 @@ def main():
                         "op": "context",
                         "id": msg.get("id"),
                         "summary": describe(value),
-                        "size": len(as_text(value)) if value is not None else 0,
+                        "size": text_size(value),
                     }
                 )
             elif op == "inventory":
@@ -936,6 +1547,8 @@ def main():
             elif op == "restore":
                 failed = restore(msg.get("state") or {})
                 _WIRE.send({"op": "restored", "id": msg.get("id"), "failed": failed})
+            elif op == "ping":
+                _WIRE.send({"op": "pong", "id": msg.get("id")})
             elif op == "shutdown":
                 os._exit(0)
         except KeyboardInterrupt:
@@ -946,7 +1559,7 @@ def main():
 
 if __name__ == "__main__":
     try:
-        signal.signal(signal.SIGINT, signal.default_int_handler)
+        signal.signal(signal.SIGINT, _on_sigint)
     except Exception:
         pass
     main()

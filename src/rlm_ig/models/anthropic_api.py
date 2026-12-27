@@ -21,7 +21,10 @@ from .base import Chat, Model, Reply, StatelessChat, TextSink
 # Models that support server-side refusal fallbacks. With the option on, a
 # request a safety classifier declines is retried on the fallback model
 # Anthropic recommends for that refusal category, inside the same call.
-FALLBACK_MODELS = {"claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5"}
+FALLBACK_MODELS = {
+    "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5",
+    "claude-sonnet-5-6", "claude-sonnet-5-5",
+}  # fmt: skip
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
 
 CACHE = {"type": "ephemeral"}
@@ -90,10 +93,14 @@ class AnthropicAPI(Model):
             try:
                 self._client = anthropic.AsyncAnthropic(**self._client_options)
             except anthropic.AnthropicError as exc:
-                raise ModelError(
-                    f"{self.spec}: no usable Anthropic credentials ({exc}). Set ANTHROPIC_API_KEY or run `ant auth login`."
-                ) from None
+                raise self.no_credentials(exc) from None
         return self._client
+
+    def no_credentials(self, exc: Exception) -> ModelError:
+        return ModelError(
+            f"{self.spec}: no usable Anthropic credentials ({str(exc).strip(chr(34))}). "
+            "Run `ant auth login` or set ANTHROPIC_API_KEY."
+        )
 
     def chat(self, system: str) -> Chat:
         return _AnthropicChat(self, system)
@@ -106,11 +113,11 @@ class AnthropicAPI(Model):
             except Exception:  # noqa: BLE001 - shutting down
                 pass
 
-    def usage(self, raw: Any) -> Usage:
+    def usage(self, raw: Any, *, at_least: int = 0) -> Usage:
         fresh = int(getattr(raw, "input_tokens", 0) or 0)
         written = int(getattr(raw, "cache_creation_input_tokens", 0) or 0)
         read = int(getattr(raw, "cache_read_input_tokens", 0) or 0)
-        output = int(getattr(raw, "output_tokens", 0) or 0)
+        output = max(at_least, int(getattr(raw, "output_tokens", 0) or 0))
         cost = pricing_table.estimate(
             self.model_name, self.pricing, fresh_input=fresh, output=output, cache_read=read, cache_write=written
         )
@@ -151,11 +158,18 @@ class _AnthropicChat(StatelessChat):
                         client.beta.messages, {**payload, "betas": [FALLBACK_BETA], "fallbacks": "default"}, on_text
                     )
                 except (TypeError, anthropic.BadRequestError) as exc:
+                    if _is_missing_credentials(exc):
+                        raise
                     # An SDK or endpoint that does not know the option: carry on without it.
                     if isinstance(exc, anthropic.BadRequestError) and "fallback" not in str(exc).lower():
                         raise
                     self.model.refusal_fallback = False
             return await self._stream(client.messages, payload, on_text)
+        except TypeError as exc:
+            # The SDK looks for credentials when it sends, not when it is created.
+            if _is_missing_credentials(exc):
+                raise self.model.no_credentials(exc) from None
+            raise
         except anthropic.AuthenticationError as exc:
             raise ModelError(
                 f"{self.model.spec}: authentication failed ({exc.message}). Check ANTHROPIC_API_KEY."
@@ -189,14 +203,19 @@ class _AnthropicChat(StatelessChat):
                     so_far = "".join(pieces)
                     if looks_runaway(so_far, max_chars=self.model.max_reply_chars):
                         # Leaving the block closes the connection, which stops generation.
-                        return Reply(
-                            text=so_far, usage=Usage(output_tokens=size // 4), model=self.model.spec, stop="runaway"
+                        # What was generated so far is billed all the same.
+                        usage = self.model.usage(
+                            getattr(stream.current_message_snapshot, "usage", None), at_least=size // 4
                         )
+                        return Reply(text=so_far, usage=usage, model=self.model.spec, stop="runaway")
             message = await stream.get_final_message()
         if message.stop_reason == "refusal":
             details = getattr(message, "stop_details", None)
             category = getattr(details, "category", None) or "unspecified"
-            raise ModelError(f"{self.model.spec}: the model declined the request (refusal category: {category})")
+            raise ModelError(
+                f"{self.model.spec}: the model declined the request (refusal category: {category})",
+                usage=self.model.usage(message.usage),
+            )
         text = "".join(block.text for block in message.content if block.type == "text")
         return Reply(
             text=text,
@@ -204,3 +223,7 @@ class _AnthropicChat(StatelessChat):
             model=getattr(message, "model", None) or self.model.spec,
             stop=message.stop_reason,
         )
+
+
+def _is_missing_credentials(exc: Exception) -> bool:
+    return isinstance(exc, TypeError) and "authentication method" in str(exc)

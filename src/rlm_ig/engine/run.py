@@ -7,12 +7,13 @@ import itertools
 import json
 import tempfile
 import time
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any
 
 from ..budget import Ledger, Limits
 from ..config import Config
-from ..errors import ModelError
+from ..errors import BudgetExceeded, ModelError
 from ..models.base import Chat, Model, Reply
 from ..sandbox import Sandbox, SandboxOptions
 from ..schema import parse_json_reply, validate
@@ -83,12 +84,10 @@ class Run:
 
     async def turn(self, chat: Chat, model: Model, message: str, *, agent: str, depth: int, step: int) -> Reply:
         """One agent turn: reserve budget, wait for a slot, send, account."""
-        self.ledger.reserve(model.spec)
         started = time.monotonic()
         async with self.request_slots:
             waited = time.monotonic() - started
-            reply = await chat.send(message)
-        self._account(reply, model)
+            reply = await self._metered(model, chat.send(message))
         self.steps += 1
         if reply.stop == "runaway":
             self.events.emit(
@@ -154,13 +153,37 @@ class Run:
         return [item.strip() if isinstance(item, str) else json.dumps(item, ensure_ascii=False) for item in value]
 
     async def _complete(self, model: Model, system: str, prompt: str) -> Reply:
-        self.ledger.reserve(model.spec)
         async with self.request_slots:
-            reply = await model.complete(system, prompt)
+            return await self._metered(model, model.complete(system, prompt))
+
+    async def _metered(self, model: Model, request: Coroutine[Any, Any, Reply]) -> Reply:
+        """Check the budget, make one request, and record what it used.
+
+        Call it while holding a request slot. Hundreds of queued ``ask_map``
+        calls would otherwise all pass the check before the first of them has
+        reported a cost. This way at most the calls in flight can overshoot.
+        """
+        try:
+            self.ledger.reserve(model.spec)
+        except BudgetExceeded:
+            request.close()
+            raise
+        try:
+            reply = await request
+        except ModelError as exc:
+            if exc.usage is not None:
+                self.ledger.record(exc.usage, model.spec)
+            raise
         self._account(reply, model)
         return reply
 
     def _account(self, reply: Reply, model: Model) -> None:
+        if reply.stop == "runaway" and reply.usage.cost_usd is None:
+            # It was cut off before the backend reported a price: use what
+            # this model's output has cost so far.
+            seen = self.ledger.by_model.get(model.spec)
+            if seen is not None and seen.cost_usd is not None and seen.output_tokens:
+                reply.usage.cost_usd = seen.cost_usd / seen.output_tokens * reply.usage.output_tokens
         self.ledger.record(reply.usage, model.spec)
         if reply.usage.cost_usd is None and self.config.max_usd is not None and not self._warned_cost:
             self._warned_cost = True
@@ -194,7 +217,7 @@ def _parse_batch(text: str, wrapper: dict, schema: dict | None) -> tuple[list[st
 
 def _parse(text: str, schema: dict) -> tuple[list[str], Any]:
     try:
-        value = parse_json_reply(text)
+        value = parse_json_reply(text, schema)
     except ValueError as exc:
         return [str(exc)], None
     return validate(value, schema), value

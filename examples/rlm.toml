@@ -9,9 +9,9 @@ max_calls = 300                     # model calls, all agents combined
 max_steps = 20                      # turns per agent
 max_depth = 2                       # levels of sub-agents
 # timeout = 900                     # wall-clock seconds for a run
+cell_timeout = 120                  # seconds a cell may compute
 
 [sandbox]
-cell_timeout = 120                  # seconds a cell may compute
 # pass_env = ["DATABASE_URL"]       # environment variables model code may see
 # memory_mb = 4096
 # preset = "docker"                 # run model code in a locked-down container (needs Docker)

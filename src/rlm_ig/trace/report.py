@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import html
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..errors import RlmError
 from ..text import clip_middle, first_line
+from . import to_json
 from .console import _prose, agent_label
 
 
@@ -55,6 +56,17 @@ class Trace:
 
 def build(events: list[dict[str, Any]]) -> Trace:
     """Fold a flat event list into agents, steps and calls."""
+    try:
+        return _build(events)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise _not_a_trace(exc) from exc
+
+
+def _not_a_trace(exc: Exception) -> RlmError:
+    return RlmError(f"this is not a trace rlm-ig can read ({type(exc).__name__}: {exc})")
+
+
+def _build(events: list[dict[str, Any]]) -> Trace:
     trace = Trace()
     open_calls: dict[int, dict] = {}
     for e in events:
@@ -123,6 +135,14 @@ def _call_line(call: dict) -> str:
 def outline(events: list[dict[str, Any]], *, full: bool = False, width: int = 100) -> str:
     """A readable account of a run. ``full`` includes code and output."""
     trace = build(events)
+    try:
+        text = _outline(trace, full, width)
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise _not_a_trace(exc) from exc
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")  # half a surrogate pair cannot be printed
+
+
+def _outline(trace: Trace, full: bool, width: int) -> str:
     start, end = trace.start, trace.end
     lines = [f"task    {first_line(start.get('task', '?'), width)}"]
     models = start.get("model", "?")
@@ -278,6 +298,7 @@ def render_html(events: list[dict[str, Any]]) -> str:
             for agent_id, a in trace.agents.items()
         },
     }
-    data = json.dumps(payload, ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\u0021--")
-    title = html.escape(first_line(trace.start.get("task", "run"), 60))
-    return _PAGE.replace("__TITLE__", title).replace("__DATA__", data)
+    data = to_json(payload).replace("</", "<\\/").replace("<!--", "<\\u0021--")
+    title = html.escape(first_line(str(trace.start.get("task", "run")), 60))
+    page = _PAGE.replace("__TITLE__", title).replace("__DATA__", data)
+    return page.encode("utf-8", "backslashreplace").decode("utf-8")  # \\ud83d is also how JSON spells it

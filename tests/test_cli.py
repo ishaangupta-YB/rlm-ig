@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import socket
+import subprocess
 import sys
 import textwrap
+import zipfile
 
 import pytest
 
@@ -908,3 +912,88 @@ def test_run_without_a_task_is_a_usage_error(capsys):
     with pytest.raises(SystemExit) as info:
         main(["run"])
     assert info.value.code == 2 and "the following arguments are required: task" in capsys.readouterr().err
+
+
+# --------------------------------------------------------- checked before paying
+
+
+def test_output_folder_and_schema_are_checked_before_the_model_runs(capsys, config, traces, tmp_path):
+    code, _, err = run_cli(capsys, "t", "--config", config, "-o", tmp_path / "nowhere" / "a.txt")
+    assert code == 1 and "no such directory" in err
+    code, _, err = run_cli(capsys, "t", "--config", config, "--schema", '{"type": "int"}')
+    assert code == 1 and "unknown type 'int'" in err
+    assert not traces.exists()
+
+
+def test_a_bad_model_is_reported_without_waiting_for_stdin(capsys, config, monkeypatch):
+    class Slow(io.StringIO):
+        def isatty(self):
+            return False
+
+        def read(self, *args):
+            raise AssertionError("stdin was read")
+
+    monkeypatch.setattr(sys, "stdin", Slow())
+    code, _, err = run_cli(capsys, "t", "--config", config, "-m", "nope:x")
+    assert code == 1 and "unknown model" in err
+
+
+def test_a_closed_stdin_means_no_context(capsys, make_config, monkeypatch):
+    monkeypatch.setattr(sys, "stdin", None)
+    code, out, _ = run_cli(capsys, "t", "--config", make_config('reply("submit(context is None)")'), "-q")
+    assert code == 0 and out.strip() == "true"
+
+
+def test_an_answer_the_terminal_cannot_show_is_escaped(make_config, tmp_path):
+    config = make_config('reply("submit(chr(0xd800) + chr(233))")')
+    out = tmp_path / "answer.txt"
+    done = subprocess.run(
+        [sys.executable, "-m", "rlm_ig", "t", "--config", config, "-q", "-o", str(out)],
+        stdin=subprocess.DEVNULL, capture_output=True, env={**os.environ, "PYTHONIOENCODING": "ascii"},
+    )  # fmt: skip
+    assert done.returncode == 0 and done.stdout.strip() == b"\\ud800\\xe9"
+    assert out.read_text(encoding="utf-8").strip() == "\\ud800é"
+
+
+def test_a_hanging_request_does_not_keep_the_process_alive(tmp_path):
+    listener = socket.create_server(("127.0.0.1", 0))  # accepts connections, never answers
+    config = tmp_path / "hang.toml"
+    config.write_text(
+        f'model = "slow:m"\ntimeout = 0.2\ntrace = false\n'
+        f'[providers.slow]\nkind = "openai"\nbase_url = "http://127.0.0.1:{listener.getsockname()[1]}/v1"\n'
+    )
+    code = (
+        "import asyncio, sys, rlm_ig\n"
+        "async def go():\n"
+        "    await asyncio.wait_for(rlm_ig.arun('t', verbosity=0), 1)\n"
+        "try:\n    asyncio.run(go())\nexcept TimeoutError:\n    print('timed out')\n"
+    )
+    with listener:
+        done = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, timeout=25,
+            env={**os.environ, "RLM_CONFIG": str(config)},
+        )  # fmt: skip
+    assert "timed out" in done.stdout
+
+
+def test_a_zip_and_a_skipped_file_note(capsys, config, tmp_path, monkeypatch):
+    monkeypatch.setattr("rlm_ig.loaders.DIR_FILE_LIMIT", 20)
+    with zipfile.ZipFile(tmp_path / "a.zip", "w") as archive:
+        archive.writestr("small.txt", "hello")
+        archive.writestr("large.txt", "x" * 30)
+    code, out, err = run_cli(capsys, "t", "-f", tmp_path / "a.zip", "--config", config, "-q")
+    assert code == 0 and json.loads(out) == {"small.txt": "hello"}
+    assert "rlm: note:" in err and "large.txt" in err
+
+
+def test_piped_data_is_utf8_whatever_the_terminal_uses(make_config, tmp_path):
+    config = make_config('reply("submit(context + chr(8594))")')
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    done = subprocess.run(
+        [sys.executable, "-m", "rlm_ig", "t", "--config", config, "-q"],
+        input="café".encode(), capture_output=True, env=env,
+    )  # fmt: skip
+    assert done.returncode == 0 and done.stdout.strip() == "café".encode("cp1252") + b"\\u2192"
+    trace = next((tmp_path / "traces").glob("*.jsonl"))
+    done = subprocess.run([sys.executable, "-m", "rlm_ig", "trace", str(trace), "--full"], capture_output=True, env=env)
+    assert done.returncode == 0 and b"Traceback" not in done.stderr

@@ -1,8 +1,15 @@
 from __future__ import annotations
 
+import asyncio
 import json
+import os
 import re
+import signal
 import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
 
 import pytest
 
@@ -43,8 +50,9 @@ def make(cfg):
 
 
 def worker_count() -> int:
-    out = subprocess.run(["ps", "-ewwo", "args"], capture_output=True, text=True).stdout
-    return sum("rlm-worker" in line for line in out.splitlines())
+    """Workers of this process. Other runs on the machine have theirs."""
+    out = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+    return sum("rlm-worker" in line and line.split()[0] == str(os.getpid()) for line in out.splitlines()[1:])
 
 
 # ---------------------------------------------------------------- persistence
@@ -425,3 +433,231 @@ def test_a_closed_session_can_be_used_again(cfg, tmp_path):
     session.close()
     assert session.run("b").answer == 1  # a fresh REPL, restored from the file
     session.close()
+
+
+# ------------------------------------------------- crashes, conflicts, cancels
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="uses signals")
+
+
+def saved(path) -> dict:
+    return json.loads(path.read_text())["state"]
+
+
+def test_a_dataclass_its_instances_and_defaults_come_back(make, tmp_path):
+    path = tmp_path / "s.json"
+    build = (
+        "from dataclasses import dataclass\nLIMIT = 3\n@dataclass\nclass Row:\n    name: str\n"
+        "rows = [Row('a')]\ndef top(n=LIMIT):\n    return n\nhits = grep('an')\nsubmit('ok')"
+    )
+    first, _ = make({"a": build}, path=path)
+    first.run("a", context="banana")
+    first.close()
+    second, _ = make({"b": "submit([repr(rows), top(), hits[0].line, repr(Row('new'))])"}, path=path)
+    assert second.run("b").answer == ["[Row(name='a')]", 3, 1, "Row(name='new')"]
+    assert second.skipped == {}
+
+
+def test_what_cannot_be_restored_is_reported_and_stays_in_the_file(make, tmp_path):
+    path = tmp_path / "s.json"
+    module = tmp_path / "lib" / "shapes_for_test.py"
+    module.parent.mkdir()
+    module.write_text("class Box:\n    size = 5\n")
+    use = f"import sys\nsys.path.insert(0, {str(module.parent)!r})\nfrom shapes_for_test import Box\nbox = Box()\nsubmit(1)"
+    first, _ = make({"a": use}, path=path)
+    first.run("a")
+    first.close()
+
+    second, model = make({"b": "other = 2\nsubmit('box' in globals())"}, path=path)
+    assert second.run("b").answer is False
+    assert "ModuleNotFoundError" in second.skipped["box"]
+    assert "Not carried over from the saved session: Box, box" in model.turns[0].first
+    assert {"box", "other"} <= set(saved(path)["vars"])
+    second.close()
+
+    third, _ = make({"c": "submit(box.size + other)"}, path=path)
+    third.config.sandbox.env["PYTHONPATH"] = str(module.parent)
+    try:
+        assert third.run("c").answer == 7
+        assert third.skipped == {}
+    finally:
+        del third.config.sandbox.env["PYTHONPATH"]
+
+
+def test_a_crash_after_a_restore_gets_the_saved_namespace_back(make, tmp_path):
+    path = tmp_path / "s.json"
+    first, _ = make({"a": "index = {'k': 1}\nsubmit(1)"}, path=path)
+    first.run("a", context="precious")
+    first.close()
+
+    def script(turn):
+        return block(
+            ["newer = 1\nimport os\nos._exit(3)", "submit([context, index, 'newer' in globals()])"][turn.index]
+        )
+
+    model = Scripted(script)
+    with rlm.Session(model=model, config=first.config.replace(model=None), path=path) as second:
+        assert second.run("b").answer == ["precious", {"k": 1}, False]
+    assert "variables saved with the session are back" in model.turns[1].last
+    assert {"context", "index"} <= set(saved(path)["vars"])
+
+
+def test_a_crash_right_after_a_new_context_does_not_bring_the_old_one_back(cfg, tmp_path):
+    def script(turn):
+        if "first" in task_of(turn):
+            return block("submit(context)")
+        return block(["import os\nos._exit(3)", "submit(context)"][turn.index])
+
+    with rlm.Session(model=Scripted(script), config=cfg, path=tmp_path / "s.json") as session:
+        session.run("first", context="old")
+        assert session.run("second", context="new").answer == "new"
+        assert session.run("first").answer == "new"
+
+
+@posix_only
+@pytest.mark.parametrize("with_path", [True, False], ids=["saved", "unsaved"])
+def test_a_worker_killed_between_tasks_is_replaced_and_the_model_is_told(make, tmp_path, with_path):
+    path = tmp_path / "s.json" if with_path else None
+    session, model = make({"a": "big = [1, 2]\nsubmit(1)", "b": "submit('big' in globals())"}, path=path)
+    session.run("a", context="ctx")
+    os.kill(session._sandbox._proc.pid, signal.SIGKILL)
+    time.sleep(0.2)
+    result = session.run("b")
+    assert result.ok and result.answer is with_path
+    assert "The REPL process stopped (killed by SIGKILL)" in model.turns[-1].first
+    if path:
+        assert "big" in saved(path)["vars"]
+
+
+def test_a_failed_save_keeps_the_answer(make, tmp_path):
+    path = tmp_path / "s.json"
+    path.mkdir()  # nothing can be written over a folder
+    session, _ = make({"a": "submit('expensive')"}, path=path)
+    result = session.run("a")
+    assert result.ok and result.answer == "expensive"
+    assert "not saved" in result.note and result.note == session.save_error
+    assert [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")] == []
+    with pytest.raises((rlm.RlmError, OSError)):
+        session.save()
+
+
+def test_two_sessions_on_one_path_do_not_overwrite_each_other(make, tmp_path):
+    path = tmp_path / "s.json"
+    one, _ = make({"a": "mine = 1\nsubmit(1)"}, path=path)
+    two, _ = make({"b": "yours = 1\nsubmit(1)"}, path=path)
+    one.variables(), two.variables()
+    assert one.run("a").note is None
+    assert "changed by another session" in two.run("b").note
+    assert "mine" in saved(path)["vars"] and "yours" not in saved(path)["vars"]
+    two.path = tmp_path / "other.json"
+    two.save()
+    assert "yours" in saved(two.path)["vars"]
+
+
+WRITER = """
+import sys
+import rlm_ig as rlm
+who, path = sys.argv[1:]
+model = rlm.Scripted([f"```python\\n{who} = 'x' * 300000\\nsubmit(1)\\n```"])
+config = rlm.Config(verbosity=0, trace=False)
+with rlm.Session(model=model, config=config, path=path) as session:
+    results = [session.run(who) for _ in range(15)]
+assert all(r.ok for r in results)
+print(sum(r.note is None for r in results))
+"""
+
+
+def test_two_processes_on_one_path_never_break_the_file(tmp_path):
+    path = tmp_path / "s.json"
+    env = {**os.environ, "PYTHONPATH": str(Path(rlm.__file__).parents[1])}
+    writers = [
+        subprocess.Popen([sys.executable, "-c", WRITER, who, str(path)], stdout=subprocess.PIPE, text=True, env=env)
+        for who in ("aa", "bb")
+    ]
+    saves = [int(w.communicate(timeout=50)[0]) for w in writers]
+    assert [w.returncode for w in writers] == [0, 0]
+    file = json.loads(path.read_text())
+    assert len(file["history"]) == sum(saves)  # no save that was reported as done was overwritten
+    assert [p.name for p in tmp_path.iterdir()] == ["s.json"]
+
+
+def test_a_refused_file_is_still_there_after_a_second_try(make, tmp_path):
+    path = tmp_path / "s.json"
+    path.write_text('{"version": 99, "future": "precious"}')
+    session, _ = make({"a": "submit(1)"}, path=path)
+    for _ in range(2):
+        with pytest.raises(rlm.RlmError, match="incompatible version"):
+            session.run("a")
+    assert "precious" in path.read_text()
+    assert worker_count() == 0
+
+
+def _hanging(turn):
+    if turn.oneshot:
+        return asyncio.sleep(1000)
+    return block("kept = 5\nask('x')" if "first" in task_of(turn) else "submit(kept)")
+
+
+def test_a_cancelled_task_leaves_the_session_usable(cfg, tmp_path):
+    async def go():
+        async with rlm.Session(model=Scripted(_hanging), config=cfg, path=tmp_path / "s.json") as session:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(session.arun("first"), 1)
+            return await asyncio.wait_for(session.arun("second"), 15)
+
+    assert run_async(go()).answer == 5
+
+
+def test_a_task_that_hits_the_hard_time_limit_still_saves(cfg, tmp_path, monkeypatch):
+    async def go():
+        config = cfg.replace(timeout=100)
+        async with rlm.Session(model=Scripted(_hanging), config=config, path=tmp_path / "s.json") as session:
+            await session.avariables()
+            real = asyncio.wait_for
+
+            async def hurried(awaitable, timeout):
+                return await real(awaitable, 1 if timeout == 180 else timeout)  # the hard limit for timeout=100
+
+            monkeypatch.setattr("rlm_ig.api.asyncio.wait_for", hurried)
+            return await real(session.arun("first"), 20)
+
+    result = run_async(go())
+    assert result.status == "failed" and "time limit" in result.error
+    assert "kept" in saved(tmp_path / "s.json")["vars"]
+
+
+@posix_only
+def test_ctrl_c_stops_the_task_and_not_only_the_loop(cfg):
+    model = Scripted(_hanging)
+    with rlm.Session(model=model, config=cfg) as session:
+        session.variables()
+        threading.Timer(1, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        with pytest.raises(KeyboardInterrupt):
+            session.run("first")
+        assert session.run("second").answer == 5
+        assert [h["task"] for h in session.history] == ["second"]
+
+
+def test_first_uses_at_the_same_time_share_one_worker(cfg):
+    async def go():
+        async with rlm.Session(model=by_task({"a": "submit(1)"}), config=cfg) as session:
+            await asyncio.gather(session.arun("a"), session.avariables(), session.avariables())
+            return worker_count()
+
+    assert run_async(go()) == 1
+    assert worker_count() == 0
+
+
+def test_a_variable_that_cannot_be_saved_is_not_called_missing_while_it_is_there(make, tmp_path):
+    session, model = make({"a": UNPICKLABLE, "b": "submit(1)"}, path=tmp_path / "s.json")
+    session.run("a")
+    session.run("b")
+    assert "lock (lock)" in model.turns[-1].first and "Not carried over" not in model.turns[-1].first
+
+
+def test_a_folder_that_cannot_be_made_is_an_error_before_any_model_call(make, tmp_path):
+    (tmp_path / "file").write_text("in the way")
+    session, model = make({"a": "submit(1)"}, path=tmp_path / "file" / "s.json")
+    with pytest.raises(OSError):
+        session.run("a")
+    assert model.turns == []

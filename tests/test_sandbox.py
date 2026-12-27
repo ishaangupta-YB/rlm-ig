@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import os
+import signal
 import sys
 
 import pytest
 
 from rlm_ig.errors import SandboxError
-from rlm_ig.sandbox import Sandbox, SandboxOptions
+from rlm_ig.sandbox import Sandbox, SandboxOptions, host
 from rlm_ig.sandbox.host import _startup_hint, _stderr_summary
 
 from helpers import run_async
@@ -444,3 +446,493 @@ def test_a_crash_mid_run_gets_no_hint_and_restarts():
     assert crashed.restarted and "exit code 7" in crashed.error
     assert "Hint:" not in crashed.error
     assert after.stdout.strip() == "ctx"
+
+
+# -------------------------------------------------- losing, stopping, replacing
+
+posix_only = pytest.mark.skipif(os.name != "posix", reason="uses signals")
+
+
+async def _answer(kind, msg):
+    return {"ok": True, "value": {"j": "answer"}}
+
+
+async def _never(kind, msg):
+    await asyncio.sleep(1000)
+
+
+@posix_only
+def test_a_loop_of_quick_calls_still_hits_the_time_limit():
+    calls = 0
+
+    async def refuse(kind, msg):
+        nonlocal calls
+        calls += 1
+        return {"ok": False, "etype": "BudgetExceeded", "error": "spent"}
+
+    async def body(sb):
+        loop = "kept = 1\nwhile True:\n    try:\n        ask('x')\n    except Exception:\n        pass"
+        result = await asyncio.wait_for(sb.run(loop, refuse), 20)
+        return result, await sb.run("kept")
+
+    result, after = session(body, options=SandboxOptions(cell_timeout=0.5))
+    assert result.interrupted and calls > 10
+    assert after.stdout.strip() == "1"
+
+
+def test_waiting_for_a_call_does_not_count_against_the_time_limit():
+    async def slow(kind, msg):
+        await asyncio.sleep(1.5)
+        return {"ok": True, "value": {"j": "late"}}
+
+    result = session(lambda sb: sb.run("print(ask('x'))", slow), options=SandboxOptions(cell_timeout=0.5))
+    assert result.error is None and result.stdout.strip() == "late"
+
+
+@posix_only
+def test_a_sandbox_is_usable_after_a_run_was_cancelled_during_a_call():
+    async def body(sb):
+        await sb.run("kept = 7")
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sb.run("kept = 8\nask('x')\nkept = 9", _never), 0.5)
+        rows = await asyncio.wait_for(sb.inventory(), 10)
+        return rows, await sb.run("print(kept, ask('y'))", _answer)
+
+    rows, after = session(body)
+    assert [r["name"] for r in rows] == ["kept"]
+    assert after.stdout.strip() == "8 answer"
+
+
+@posix_only
+def test_a_cancelled_thread_pool_of_calls_does_not_cost_the_variables():
+    cell = (
+        "from concurrent.futures import ThreadPoolExecutor\nkept = 1\n"
+        "with ThreadPoolExecutor(2) as pool:\n    list(pool.map(ask, 'abcdef'))"
+    )
+
+    async def body(sb):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sb.run(cell, _never), 0.5)
+        return await sb.run("kept")
+
+    assert session(body).stdout.strip() == "1"
+
+
+@posix_only
+def test_a_cancelled_cell_that_will_not_stop_is_replaced_and_reported():
+    stubborn = "import time\nwhile True:\n    try:\n        time.sleep(1)\n    except KeyboardInterrupt:\n        pass"
+
+    async def body(sb):
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(sb.run(stubborn), 0.5)
+        return await sb.run("1"), await sb.run("2")
+
+    first, second = session(body, context="ctx")
+    assert first.restarted and "a cancelled cell did not stop" in first.error
+    assert second.stdout.strip() == "2"
+
+
+def test_a_message_cut_off_by_cancellation_does_not_garble_the_next_one():
+    async def body(sb):
+        await sb.run("big = 'x' * 30_000_000")
+        for delay in (0.02, 0.05, 0.1, 0.15):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(sb.snapshot(), delay)
+        return await sb.run("len(big)")
+
+    assert session(body).stdout.strip() == "30000000"
+
+
+def test_a_call_that_outlives_its_cell_gets_an_error_not_silence():
+    async def body(sb):
+        await sb.run(
+            "from concurrent.futures import ThreadPoolExecutor\nf = ThreadPoolExecutor(1).submit(ask, 'x')", _never
+        )
+        return await asyncio.wait_for(sb.run("f.result()", _answer), 10)
+
+    result = session(body)
+    assert "SubcallError" in result.error and "ended before this call finished" in result.error
+
+
+@posix_only
+@pytest.mark.parametrize("settle", [0, 0.3], ids=["just-now", "a-while-ago"])
+def test_a_worker_that_died_between_cells_is_reported(settle):
+    async def body(sb):
+        await sb.run("mine = 1")
+        os.kill(sb._proc.pid, signal.SIGKILL)
+        await asyncio.sleep(settle)
+        return await sb.run("print('ran')"), await sb.run("print(context, 'mine' in globals())")
+
+    first, second = session(body, context="ctx")
+    assert first.restarted and "SIGKILL" in first.error and "every other variable is gone" in first.error
+    assert "ran" not in first.stdout
+    assert second.stdout.strip() == "ctx False"
+
+
+@posix_only
+def test_check_reports_a_replaced_worker_once_and_a_snapshot_never_comes_from_an_empty_one():
+    async def body(sb):
+        await sb.run("mine = 1")
+        os.kill(sb._proc.pid, signal.SIGKILL)
+        with pytest.raises(SandboxError, match="sandbox died"):
+            await sb.snapshot()
+        return await sb.check(), await sb.check()
+
+    lost, later = session(body)
+    assert "SIGKILL" in lost and later == ""
+
+
+@posix_only
+def test_an_interrupted_await_does_not_resume_in_a_later_cell():
+    async def body(sb):
+        stopped = await sb.run("import asyncio\nn = 0\nwhile True:\n    await asyncio.sleep(0.01)\n    n += 1")
+        await sb.run("before = n\nawait asyncio.sleep(0.2)")
+        return stopped, await sb.run("n - before")
+
+    stopped, after = session(body, options=SandboxOptions(cell_timeout=0.5))
+    assert stopped.interrupted
+    assert after.stdout.strip() == "0"
+
+
+def test_a_cell_may_delete_its_working_directory_and_crash():
+    async def body(sb):
+        await sb.run("import os, shutil\nshutil.rmtree(os.getcwd())\nos._exit(1)")
+        return await sb.run("print('back')")
+
+    assert session(body).stdout.strip() == "back"
+
+
+# -------------------------------------------------------- snapshots of real code
+
+BUILD = """
+from __future__ import annotations
+import json, re as regex
+from collections import namedtuple
+from dataclasses import dataclass
+from functools import lru_cache
+
+LIMIT = 3
+
+@dataclass
+class Row:
+    name: str
+    tags: list[Later] = None
+
+class Special(Row):
+    pass
+
+try:
+    import no_such_module_here
+except ImportError:
+    def fallback(text):
+        return '''<
+{}>'''.format(text)
+
+Point = namedtuple('Point', 'x y')
+
+@lru_cache
+def slow(n=LIMIT):
+    return json.dumps(n)
+
+rows = [Row('a'), Special('b')]
+points = [Point(1, 2)]
+alias = fallback
+"""
+
+
+def _carry(build, read, context=None):
+    """Run ``build``, move its namespace to a fresh worker, run ``read`` there."""
+
+    async def go():
+        first, second = Sandbox(SandboxOptions()), Sandbox(SandboxOptions())
+        try:
+            await first.start(context)
+            built = await first.run(build)
+            assert built.error is None, built.error
+            state = await first.snapshot()
+            await second.start(None)
+            failed = await second.restore(state)
+            return state, failed, await second.run(read)
+        finally:
+            await first.close()
+            await second.close()
+
+    return run_async(go())
+
+
+def test_snapshot_carries_imports_classes_and_everything_made_from_them():
+    read = "print(rows, points, slow(), alias('t') == fallback('t') == '<\\nt>', regex.sub('a', 'b', 'a'))"
+    state, failed, out = _carry(BUILD, read)
+    assert failed == {} and state["skipped"] == {}
+    assert out.error is None, out.error
+    assert "Row(name='a', tags=None), Special(name='b', tags=None)" in out.stdout
+    assert "[Point(x=1, y=2)] 3 True b" in out.stdout
+
+
+def test_snapshot_reports_at_once_what_could_never_be_restored():
+    build = (
+        "if True:\n    def twin():\n        return 1\nelse:\n    def twin():\n        return 2\n"
+        "made = type('Made', (), {})\nthings = [made()]\nfine = 1"
+    )
+    state, failed, _ = _carry(build, "1")
+    assert failed == {}
+    assert set(state["vars"]) == {"fine", "context"} and set(state["skipped"]) == {"twin", "made", "things"}
+    assert "Made, whose source is not known" in state["skipped"]["things"]
+
+
+def test_a_name_that_was_rebound_is_not_restored_to_its_old_definition():
+    state, _, out = _carry("def f():\n    return 'old'\n", "f()")
+    assert out.stdout.strip() == "'old'"
+    state, _, _ = _carry("def f():\n    return 'old'\ng = f\nf = len\n", "1")
+    assert "f" not in state["defs"] and "f" in state["vars"]
+    assert "g" in state["skipped"]
+
+
+def test_grep_hits_survive_a_snapshot_with_path_and_line():
+    build = "hits = grep('needle')"
+    read = "h = hits[0]\nprint(h.path, h.line, h.match, h.start, h == grep('needle')[0])"
+    state, failed, out = _carry(build, read, context={"notes": [{"text": "one\ntwo needle"}]})
+    assert failed == {} and state["skipped"] == {}
+    assert out.stdout.strip() == "('notes', 0, 'text') 2 needle 8 True"
+
+
+# ------------------------------------------------------------- fan-out mistakes
+
+
+@pytest.mark.parametrize(
+    "call",
+    ["ask_map('q', 'hello')", "ask_map('q', {'a': 1})", "ask_map({'a': 1})", "delegate_map('t', 'hello')"],
+)
+def test_a_string_or_dict_is_not_taken_for_a_list_of_items(call):
+    calls = []
+
+    async def record(kind, msg):
+        calls.append(kind)
+        return await _answer(kind, msg)
+
+    result = session(lambda sb: sb.run(call, record))
+    assert "TypeError" in result.error and "needs" in result.error
+    assert calls == []
+
+
+# ------------------------------------------------- outline, leaves, dig and grep
+
+
+def cell(code, context=None):
+    result = session(lambda sb: sb.run(code), context=context)
+    assert result.error is None, result.error
+    return result.stdout
+
+
+def test_leaves_and_dig_agree_on_paths():
+    context = {"a": [1, {"b": "x"}], "empty": [], "none": None, ("t", 1): 2}
+    out = cell("print(list(leaves()))\nprint(all(dig(context, p) == v for p, v in leaves()))", context)
+    assert out.splitlines() == [
+        "[(('a', 0), 1), (('a', 1, 'b'), 'x'), (('none',), None), ((('t', 1),), 2)]",
+        "True",
+    ]
+
+
+def test_leaves_of_a_missing_value_does_not_walk_the_context():
+    assert cell("list(leaves(context.get('nope')))", {"a": [1, 2, 3]}).strip() == "[((), None)]"
+    assert "a: list" not in cell("outline(context.get('nope'))", {"a": [1, 2, 3]})
+
+
+def test_leaves_is_lazy_and_handles_depth_and_cycles():
+    out = cell(
+        "deep = 'end'\nfor _ in range(20_000): deep = [deep]\n"
+        "print(len(next(leaves(deep))[0]))\n"
+        "loop = {'x': 1}\nloop['me'] = loop\nprint(list(leaves(loop)))\n"
+        "import itertools\nprint(next(leaves([itertools.count, 2])) is not None)"
+    )
+    assert out.splitlines() == ["20000", "[(('x',), 1)]", "True"]
+
+
+def test_dig_misses_give_the_default_and_a_text_path_is_an_error():
+    out = cell("print(dig({'a': 'text'}, ('a', 0)), dig({'a': [1]}, ('a', 5), 'none'), dig([], ('k',), 3))")
+    assert out.strip() == "None none 3"
+    assert "takes a tuple of keys" in session(lambda sb: sb.run("dig({'a': 1}, 'a')")).error
+
+
+def test_outline_folds_records_and_marks_optional_fields():
+    context = {"rows": [{"id": i, **({"error": "e"} if i % 2 else {})} for i in range(100)], "last": {"k": 1}}
+    out = cell("outline()", context)
+    assert "rows: list, 100 items" in out
+    assert "id: int x100" in out and "error?: str x50" in out
+    assert "k: int" in out and "sample" not in out
+
+
+def test_outline_of_huge_data_reaches_every_part_and_estimates_sizes():
+    code = (
+        "rows = [{'role': 'a', 'text': 'x' * 10} if i % 2 else {'role': 'b', 'n': 1} for i in range(300_000)]\n"
+        "outline({'first': rows, 'second': [[1] * 50 for _ in range(50_000)], 'tail': {'deep': 'z'}})"
+    )
+    out = cell(code)
+    assert "first: list, 300,000 items" in out and "second: list, 50,000 items" in out and "deep: str" in out
+    assert "text?: str" in out and "n?: int" in out  # both kinds of record, though they alternate
+    assert "role: str" in out and "from a sample of" in out
+    chars = int(out.split("text?: str")[1].split("(")[1].split(" chars")[0].replace(",", ""))
+    assert 1_300_000 < chars < 1_700_000  # really 1,500,000
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        "{'n': [10 ** 5000]}",
+        "{1: 'a', (1, 2): 'b', None: 'c', 'multi\\nline': 'd', 'k' * 3_000_000 + '.txt': 'e'}",
+        "{'a': [float('nan'), b'raw', {1, 2}, object()]}",
+        "{'files/%d.json' % i: '[' * 5000 for i in range(5)}",
+        "{'a': [], 'b': {}, 'c': [[], [1]]}",
+    ],
+    ids=["huge-int", "odd-keys", "odd-values", "deep-json-files", "empty"],
+)
+def test_odd_data_can_be_summarised(make):
+    out = cell(f"v = {make}\npeek(v)\noutline(v)")
+    assert 0 < len(out) < 6000
+
+
+def test_a_context_with_a_huge_integer_starts():
+    assert "dict, 1 keys" in session(lambda sb: sb.run("peek()"), context={"n": [10**5000]}).stdout
+
+
+def test_dotted_settings_are_not_mistaken_for_files():
+    out = cell("peek()", {"app.name": "shop", "db.host": "localhost", "page.title": "Hi"})
+    assert "dict, 3 keys" in out and "'shop'" in out
+    out = cell("peek()", {"src/app.ts": "let a", "README.md": "# Hi", "Makefile": "all:"})
+    assert "dict of 3 files" in out
+
+
+def test_json_lines_are_not_announced_as_one_json_value():
+    assert "JSON Lines" in cell("peek()", '{"a": 1}\n{"a": 2}\n')
+    assert "json.loads it" in cell("peek()", '{"a": 1,\n "b": 2}')
+
+
+def test_the_summary_of_a_large_json_value_is_quick():
+    code = (
+        "rows = [{'id': i, 'p': {'text': 'word ' * 20, 'xy': [0.5, 1.5]}, 'next': [i]} for i in range(300_000)]\n"
+        "import time\nstarted = time.perf_counter()\npeek({'rows': rows})\nprint(time.perf_counter() - started)"
+    )
+    assert float(cell(code).splitlines()[-1]) < 1
+
+
+def test_grep_in_nested_data_finds_numbers_and_respects_where():
+    context = {"src/a.ts": "x\ntimeout", "src/b.py": "timeout", "n": [{"code": 404, "ok": True}]}
+    out = cell(
+        "print([(h.path, h.line) for h in grep('timeout', where='*.ts')])\n"
+        "print([h.path for h in grep('404')], grep('True'))",
+        context,
+    )
+    assert out.splitlines() == ["[(('src/a.ts',), 2)]", "[('n', 0, 'code')] []"]
+
+
+# ------------------------------------------------------- containers and systems
+
+
+@pytest.mark.parametrize(
+    "stderr, image, expected",
+    [
+        ("Error: ghcr.io/x/y:1: manifest unknown", "ghcr.io/x/y:1", "`podman pull ghcr.io/x/y:1`"),
+        ("requested access to the resource is denied", "ghcr.io/x/y:1", "--sandbox podman:IMAGE"),
+        (
+            'Error: short-name "img:1" did not resolve to an alias and no unqualified-search registries are defined',
+            "img:1",
+            "docker.io/library/img:1",
+        ),
+        ("Error: crun: executable file `python3` not found in $PATH: No such file", "img", "no python3 on its PATH"),
+        ("Cannot connect to Podman. Please verify your connection", "img", "`podman machine start`"),
+    ],
+    ids=["manifest", "denied", "short-name", "no-python", "not-running"],
+)
+def test_startup_hint_for_podman(stderr, image, expected):
+    hint = _startup_hint(stderr, "podman", image)
+    assert expected in hint and "docker pull" not in hint
+
+
+def test_the_runtime_and_image_come_from_the_preset():
+    assert SandboxOptions(preset="podman:img").runtime_and_image() == ("podman", "img")
+    assert SandboxOptions(launcher=["/usr/bin/podman", "run", "img"]).runtime_and_image() == ("podman", "")
+    assert SandboxOptions(launcher=["nice"]).runtime_and_image() == ("docker", "")
+
+
+def test_files_are_read_as_utf8_whatever_the_locale(monkeypatch):
+    monkeypatch.setenv("LC_ALL", "C")
+    code = "open('t', 'wb').write('é€'.encode())\nprint(open('t').read())\nimport sys\nprint(sys.flags.utf8_mode)"
+    assert session(lambda sb: sb.run(code)).stdout.split() == ["é€", "1"]
+    off = SandboxOptions(env={"PYTHONUTF8": "0"})
+    assert session(lambda sb: sb.run("import sys\nsys.flags.utf8_mode"), options=off).stdout.strip() == "0"
+    assert "-X utf8" in " ".join(SandboxOptions(preset="docker:img").command(1))
+    assert "-X" not in SandboxOptions(preset="docker:img", env={"PYTHONUTF8": "0"}).command(1)
+
+
+FAKE_DOCKER = """#!{python}
+import os, signal, subprocess, sys
+here = {here!r}
+args = sys.argv[1:]
+with open(here + "/log", "a") as log:
+    log.write(" ".join(args[:3]) + "\\n")
+name = args[args.index("--name") + 1] if "--name" in args else args[-1]
+if args[0] == "rm":
+    os.kill(int(open(here + "/" + name).read()), signal.SIGKILL)
+else:
+    # Like the real thing: the container is not a child that dies with this client.
+    worker = subprocess.Popen([sys.executable, *args[args.index("img") + 2:]], start_new_session=True)
+    open(here + "/" + name, "w").write(str(worker.pid))
+    sys.exit(worker.wait())
+"""
+
+
+def _running(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as handle:
+            return handle.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except FileNotFoundError:
+        return False
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="looks at /proc")
+def test_a_container_too_busy_to_notice_is_removed(tmp_path, monkeypatch):
+    script = tmp_path / "docker"
+    script.write_text(FAKE_DOCKER.format(python=sys.executable, here=str(tmp_path)))
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+
+    async def body(sb):
+        pid = int((await sb.run("import os\nos.getpid()")).stdout)
+        # One C call that never lets another thread run, so the worker cannot see its stdin close.
+        result = await sb.run("sum(range(10 ** 13))")
+        gone = not _running(pid)
+        return result, gone, int((await sb.run("import os\nos.getpid()")).stdout)
+
+    result, gone, second = session(body, options=SandboxOptions(preset="docker:img", cell_timeout=0.5))
+    assert result.restarted and gone
+    assert not _running(second)
+    log = (tmp_path / "log").read_text().splitlines()
+    assert sum(line.startswith("rm -f rlm-") for line in log) == 1  # an orderly close needs no rm
+
+
+def test_killing_a_worker_on_windows_takes_its_children_too(monkeypatch):
+    commands = []
+
+    class Process:
+        pid = 4242
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+    monkeypatch.setattr(host, "_WINDOWS", True)
+    monkeypatch.setattr(host.os, "killpg", lambda *a: (_ for _ in ()).throw(ProcessLookupError()), raising=False)
+    monkeypatch.setattr(host.subprocess, "run", lambda command, **kwargs: commands.append(command))
+    process = Process()
+    Sandbox()._kill(process)
+    assert commands == [["taskkill", "/T", "/F", "/PID", "4242"]] and process.killed
+
+
+def test_a_memory_limit_that_cannot_be_set_is_reported():
+    async def body(sb):
+        return sb.problems
+
+    assert session(body, options=SandboxOptions(memory_mb=4000)) == []
+    # more than the system can count: setrlimit refuses it, as a missing module would
+    problems = session(body, options=SandboxOptions(memory_mb=10**15))
+    assert len(problems) == 1 and "memory limit" in problems[0] and "not in force" in problems[0]

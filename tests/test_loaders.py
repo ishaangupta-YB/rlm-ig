@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
+import zipfile
+
 import pytest
 
 import rlm_ig as rlm
@@ -163,6 +167,14 @@ def test_directory_keys_are_sorted_by_folder_walk(tmp_path):
     assert list(load(tmp_path)) == ["a.txt", "b.txt", "c.txt"]
 
 
+def test_oversized_files_are_named_in_a_warning(tmp_path, monkeypatch):
+    monkeypatch.setattr(loaders, "DIR_FILE_LIMIT", 50)
+    (tmp_path / "small.txt").write_text("s")
+    (tmp_path / "large.txt").write_text("l" * 51)
+    with pytest.warns(UserWarning, match="large.txt"):
+        load(tmp_path)
+
+
 def test_empty_directory_raises_config_error(tmp_path):
     with pytest.raises(rlm.ConfigError, match="no readable text files"):
         load(tmp_path)
@@ -214,3 +226,103 @@ def test_load_many_propagates_a_missing_path(tmp_path):
     (tmp_path / "a.txt").write_text("A")
     with pytest.raises(rlm.ConfigError, match="no such file"):
         load_many([str(tmp_path / "a.txt"), str(tmp_path / "missing.txt")])
+
+
+# ------------------------------------------------------------- odd encodings
+
+
+def test_a_byte_order_mark_does_not_break_json_or_csv(tmp_path):
+    (tmp_path / "a.json").write_bytes(b"\xef\xbb\xbf" + b'{"a": 1}')
+    (tmp_path / "a.csv").write_bytes(b"\xef\xbb\xbf" + b"name,n\nx,1\n")
+    (tmp_path / "b.json").write_bytes('{"a": "é"}'.encode("utf-16"))
+    assert load(tmp_path / "a.json") == {"a": 1}
+    assert load(tmp_path / "a.csv") == [{"name": "x", "n": "1"}]
+    assert load(tmp_path / "b.json") == {"a": "é"}
+    assert load(tmp_path)["b.json"] == '{"a": "é"}'  # UTF-16 text is full of NUL bytes but not binary
+
+
+def test_jsonl_records_may_contain_unicode_line_separators(tmp_path):
+    path = tmp_path / "a.jsonl"
+    path.write_bytes('{"t": "one\u2028two\x85three"}\r\n{"t": "x"}\n'.encode())
+    assert load(path) == [{"t": "one\u2028two\x85three"}, {"t": "x"}]
+
+
+def test_json_lines_under_a_json_name_load_as_records(tmp_path):
+    path = tmp_path / "export.json"
+    path.write_text('{"a": 1}\n{"a": 2}\n')
+    assert load(path) == [{"a": 1}, {"a": 2}]
+
+
+def test_csv_with_a_very_large_field(tmp_path):
+    path = tmp_path / "big.csv"
+    path.write_text('id,text\n1,"' + "x" * 300_000 + '"\n')
+    assert len(load(path)[0]["text"]) == 300_000
+
+
+# ------------------------------------------------------------------ archives
+
+
+def make_zip(path, files):
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    return path
+
+
+def test_zip_loads_like_a_directory(tmp_path):
+    path = make_zip(
+        tmp_path / "flows.zip",
+        {
+            "flows/a.json": '{"a": 1}',
+            "flows/node_modules/x/index.js": "skip",
+            "flows/.git/config": "skip",
+            "flows/build/main.ts": "keep",
+            "__MACOSX/flows/._a.json": "skip",
+            "flows/logo.png": b"\x89PNG\0\0",
+        },
+    )
+    assert load(path) == {"flows/a.json": '{"a": 1}', "flows/build/main.ts": "keep"}
+
+
+def test_zip_that_unpacks_to_too_much_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(loaders, "ARCHIVE_LIMIT", 1000)
+    path = make_zip(tmp_path / "bomb.zip", {f"{i}.txt": "0" * 400 for i in range(5)})
+    with pytest.raises(rlm.ConfigError, match="unpacks to more than"):
+        load(path)
+
+
+def test_a_broken_zip_is_a_config_error(tmp_path):
+    (tmp_path / "x.zip").write_bytes(b"not a zip")
+    with pytest.raises(rlm.ConfigError, match="x.zip"):
+        load(tmp_path / "x.zip")
+
+
+# ---------------------------------------------------------------- git projects
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_a_git_project_loads_what_git_says_is_source(tmp_path):
+    files = {
+        ".gitignore": "target/\nout.txt\n",
+        "src/main.rs": "fn main() {}",
+        "src/build/plan.rs": "// tracked source in a folder called build",
+        "target/debug/junk.d": "junk",
+        "out.txt": "ignored",
+        "new.rs": "// not added yet",
+        ".env": "SECRET=1",
+    }
+    for name, text in files.items():
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(text)
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    subprocess.run(["git", "-C", str(tmp_path), "add", "src"], check=True)
+    assert sorted(load(tmp_path)) == ["new.rs", "src/build/plan.rs", "src/main.rs"]
+    assert sorted(load(tmp_path / "src")) == ["build/plan.rs", "main.rs"]
+
+
+def test_a_marked_cache_directory_is_skipped_without_git(tmp_path):
+    (tmp_path / "target").mkdir()
+    (tmp_path / "target" / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55")
+    (tmp_path / "target" / "junk.txt").write_text("junk")
+    (tmp_path / "main.rs").write_text("fn main() {}")
+    assert load(tmp_path) == {"main.rs": "fn main() {}"}

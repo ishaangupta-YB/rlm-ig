@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 
 class RlmError(Exception):
     """Base class for every error this package raises on purpose."""
@@ -14,9 +16,11 @@ class ConfigError(RlmError):
 class ModelError(RlmError):
     """A model backend failed: missing binary, bad credentials, API error."""
 
-    def __init__(self, message: str, *, retryable: bool = False):
+    def __init__(self, message: str, *, retryable: bool = False, usage: Any = None):
         super().__init__(message)
         self.retryable = retryable
+        #: what the failed call consumed (a :class:`~rlm_ig.budget.Usage`), when the backend knows
+        self.usage = usage
 
 
 class BudgetExceeded(RlmError):

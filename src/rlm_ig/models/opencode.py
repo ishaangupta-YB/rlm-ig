@@ -23,8 +23,8 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import concurrent.futures
 import contextlib
+import http.client
 import json
 import os
 import re
@@ -39,6 +39,7 @@ from typing import Any
 from .. import procs
 from ..budget import Usage
 from ..errors import ModelError
+from ..threads import in_thread
 from .base import Chat, Model, Reply, TextSink, replay_message
 
 AGENT = "rlm"
@@ -126,7 +127,6 @@ class OpenCode(Model):
         self.info: dict[str, Any] = {}
         self._server: _Server | None = None
         self._server_lock = asyncio.Lock()
-        self._pool: concurrent.futures.ThreadPoolExecutor | None = None
 
     # ------------------------------------------------------------- plumbing
 
@@ -174,18 +174,10 @@ class OpenCode(Model):
     def chat(self, system: str) -> Chat:
         return _OpenCodeChat(self, system)
 
-    def pool(self) -> concurrent.futures.ThreadPoolExecutor:
-        if self._pool is None:
-            self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=32, thread_name_prefix="rlm-opencode")
-        return self._pool
-
     async def close(self) -> None:
         server, self._server = self._server, None
         if server is not None:
             await server.stop()
-        pool, self._pool = self._pool, None
-        if pool is not None:
-            pool.shutdown(wait=False, cancel_futures=True)
         if self.mode == "run" and self.info.get("mode") == "run":
             self.mode = "auto"  # let a later run try the server again
 
@@ -262,7 +254,7 @@ class _Server:
                     self.errors.setdefault(found[0], (found[1], loop.time()))
 
     def request(self, method: str, path: str, body: Any = None, timeout: float = 60) -> Any:
-        """Blocking JSON request; call it through the model's thread pool."""
+        """Blocking JSON request; :meth:`call` runs it on a thread."""
         token = base64.b64encode(f"opencode:{self.password}".encode()).decode()
         headers = {"authorization": f"Basic {token}", "content-type": "application/json", "accept": "application/json"}
         data = None if body is None else json.dumps(body).encode()
@@ -271,15 +263,19 @@ class _Server:
             with _NO_PROXY.open(request, timeout=timeout) as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
+            detail = ""
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                detail = exc.read().decode("utf-8", "replace")[:500]
             raise ModelError(f"opencode server returned HTTP {exc.code} for {method} {path}: {detail}") from None
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+        except (OSError, http.client.HTTPException) as exc:
             raise ModelError(f"opencode server request failed ({method} {path}): {exc}", retryable=True) from None
-        return json.loads(raw) if raw.strip() else None
+        try:
+            return json.loads(raw) if raw.strip() else None
+        except ValueError:
+            raise ModelError(f"opencode server sent something other than JSON for {method} {path}") from None
 
     async def call(self, method: str, path: str, body: Any = None, timeout: float = 60) -> Any:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self.model.pool(), self.request, method, path, body, timeout)
+        return await in_thread(self.request, method, path, body, timeout)
 
     async def stop(self) -> None:
         proc, self._proc = self._proc, None

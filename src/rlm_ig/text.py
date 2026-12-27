@@ -224,6 +224,17 @@ def _salvage(lines: list[str]) -> str | None:
     return None
 
 
+_TOOL_CALL = re.compile(
+    r"^\s*(?:<\W*(?:DSML\W*)?(?:tool_?calls?|function_?calls?|calls|invoke|tool_use)(?![a-z])|\[TOOL_CALLS\])",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def is_tool_call(reply: str) -> bool:
+    """Whether a reply without code is an attempt at native tool calling, written out as text."""
+    return bool(_TOOL_CALL.search(reply))
+
+
 def first_line(text: str, width: int = 100) -> str:
     """The first non-empty line of ``text``, shortened for one-line display."""
     for line in text.splitlines():

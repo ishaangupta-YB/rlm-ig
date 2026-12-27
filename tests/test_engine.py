@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 
 import pytest
 
 import rlm_ig as rlm
+from rlm_ig.api import Engine
 from rlm_ig.models.scripted import Scripted
 from rlm_ig.trace import read_trace
 
@@ -491,8 +493,9 @@ def test_no_worker_processes_are_left_behind(solve):
     import subprocess
 
     def workers() -> int:
-        out = subprocess.run(["ps", "-ewwo", "args"], capture_output=True, text=True).stdout
-        return sum("rlm-worker" in line for line in out.splitlines())
+        # Only this process's children: other runs on the machine have workers of their own.
+        out = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+        return sum("rlm-worker" in line and line.split()[0] == str(os.getpid()) for line in out.splitlines())
 
     before = workers()
     solve(Scripted(sub_agent_script))
@@ -591,3 +594,128 @@ def test_batching_can_be_switched_off(solve, cfg):
     script = [block("submit(ask_map('Echo.', ['a', 'b', 'c']))")]
     result = solve(script, asks=lambda p: calls.append(p) or data_of(p), config=cfg.replace(ask_batch=1))
     assert result.answer == ["a", "b", "c"] and len(calls) == 3
+
+
+# ---------------------------------------------------------- limits under load
+
+
+@pytest.mark.parametrize("limit", [{"max_usd": 0.5}, {"max_tokens": 300}])
+def test_queued_ask_map_calls_stop_at_the_limit(cfg, limit):
+    # Every queued call used to pass the budget check before the first one had reported its cost.
+    model = Scripted(
+        [block("ask_map([f'q{i}' for i in range(200)])")] + [block("submit('stopped')")],
+        asks=lambda prompt: "a" * 200,
+        cost_per_call=0.10,
+        delay=0.005,
+    )
+    result = rlm.run("t", model=model, config=cfg.replace(max_parallel=4, **limit))
+    assert result.status == "partial"
+    assert result.usage.calls <= 12  # the limit, plus the calls in flight, plus the wrap-up turn
+
+
+def test_the_time_limit_also_stops_queued_calls(cfg):
+    model = Scripted(
+        [block("ask_map([f'q{i}' for i in range(100)])")] + [block("submit('stopped')")],
+        asks=lambda prompt: "ok",
+        delay=0.05,
+    )
+    result = rlm.run("t", model=model, config=cfg.replace(max_parallel=1, timeout=0.5))
+    assert result.status == "partial" and result.seconds < 3
+
+
+def test_a_failed_call_that_was_billed_counts(cfg):
+    from rlm_ig.budget import Usage
+
+    class Refusing(Scripted):
+        async def complete(self, system, prompt):
+            raise rlm.ModelError("declined", usage=Usage(input_tokens=1000, output_tokens=5, cost_usd=0.25))
+
+    model = Refusing([block("try:\n    ask('q')\nexcept Exception as exc:\n    submit(str(exc))")])
+    result = rlm.run("t", model=model, config=cfg)
+    assert "declined" in result.answer
+    assert result.usage.cost_usd == pytest.approx(0.25) and result.usage.input_tokens >= 1000
+
+
+# ------------------------------------------------------------ prose and checks
+
+
+def test_announcements_before_any_code_are_not_taken_as_the_answer(solve):
+    model = Scripted(["I will look at the data.", "Let me start with that.", block("submit(len(context))")])
+    result = solve(model, context="x" * 50)
+    assert result.answer == 50 and result.note is None
+
+
+def test_an_accepted_prose_answer_is_flagged(solve):
+    result = solve(Scripted([block("print(1)"), "It is 42.", "It is 42."]), context="data")
+    assert result.ok and result.answer == "It is 42." and "never called submit" in result.note
+
+
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="ask_map">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>',
+        '<tool_call>\n{"name": "ask", "arguments": {"prompt": "hi"}}\n</tool_call>',
+        '<invoke name="python">',
+        '[TOOL_CALLS][{"name": "ask"}]',
+        "<|tool_calls_begin|>ask",
+    ],
+)
+def test_a_written_out_tool_call_is_never_the_answer(solve, cfg, markup):
+    tried = f"Let me check the labels.\n\n{markup}"
+    model = Scripted([block("print(1)"), tried, tried, tried, block("submit('done')")])
+    result = solve(model, context="data")
+    assert result.ok and result.answer == "done" and result.note is None
+    assert "are Python functions" in model.turns[2].last
+    stuck = solve(Scripted([tried] * 5), context="data", config=cfg.replace(max_steps=3))
+    assert stuck.status == "failed" and stuck.answer is None
+
+
+def test_an_empty_schema_is_no_schema(solve):
+    assert solve(Scripted(["It is 42.", "It is 42."]), schema={}).answer == "It is 42."
+
+
+def test_a_broken_schema_is_refused_before_any_model_call(cfg):
+    model = Scripted([block("submit('x')")])
+    for schema in (
+        {"type": "string", "pattern": r"^\p{L}+$"},
+        {"type": "int"},
+        {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/A"}}},
+        {"items": {"$ref": "#/$defs/Missing"}},
+        {"$ref": "https://example.com/schema.json"},
+    ):
+        with pytest.raises(rlm.SchemaError):
+            rlm.run("t", model=model, schema=schema, config=cfg)
+    assert model.turns == []
+
+
+def test_a_broken_schema_in_ask_is_an_error_the_model_can_read(solve):
+    code = "try:\n    ask('q', schema={'type': 'int'})\nexcept Exception as exc:\n    submit(str(exc))"
+    assert "unknown type 'int'" in solve([block(code)]).answer
+
+
+def test_a_blocking_tool_does_not_hold_up_a_finished_run(cfg):
+    import time
+
+    started = time.monotonic()
+
+    def stuck():
+        time.sleep(20)
+
+    async def go():
+        engine = Engine(cfg.replace(model=Scripted([block("stuck()")])), [stuck])
+        try:
+            await asyncio.wait_for(engine.solve("t"), 1.5)
+        finally:
+            await engine.close()
+
+    with pytest.raises(TimeoutError):
+        asyncio.run(go())
+    assert time.monotonic() - started < 10
+
+
+def test_a_tool_that_raises_stop_iteration_reports_it(solve):
+    def nxt():
+        return next(iter([]))
+
+    result = solve([block("try:\n    nxt()\nexcept ToolError as exc:\n    submit(str(exc))")], tools=[nxt])
+    assert "StopIteration" in result.answer

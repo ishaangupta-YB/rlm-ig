@@ -109,8 +109,10 @@ def test_full_run_with_sub_calls_through_the_server(upstream, cfg):
         result = rlm.run("Ping twice.", model="opencode:mock/m1", config=cfg)
     assert result.ok and result.answer == ["PONG", "PONG", "NOT FOUND"]
     assert result.usage.calls == 5 and result.usage.input_tokens == 600
-    listing = subprocess.run(["ps", "-ewwo", "args"], capture_output=True, text=True).stdout
-    assert not any(" serve --hostname 127.0.0.1" in line and "opencode" in line for line in listing.splitlines())
+    # Only children of this process: other runs on the machine have servers too.
+    listing = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+    ours = [line for line in listing.splitlines() if line.split(None, 1)[0] == str(os.getpid())]
+    assert not any(" serve --hostname 127.0.0.1" in line and "opencode" in line for line in ours)
 
 
 @needs_opencode
@@ -177,4 +179,3 @@ def test_spec_strings_resolve_to_this_backend(cfg):
 
     assert resolve("opencode", cfg).spec == "opencode"
     assert resolve("opencode:anthropic/claude-haiku-5-5", cfg).model_name == "anthropic/claude-haiku-5-5"
-    assert os.name  # keep the import used on every platform

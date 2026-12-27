@@ -5,13 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from typing import Any
 
 from ..errors import BudgetExceeded, DelegationRefused, RlmError, StepsExhausted, ToolError
 from ..models.base import Chat, Model
 from ..sandbox import Sandbox, encode
-from ..schema import validate
-from ..text import clip_middle, extract_code_with_repairs, first_line
+from ..schema import check_schema, validate
+from ..text import clip_middle, extract_code_with_repairs, first_line, is_tool_call
 from ..tools import Toolbox
 from . import prompts
 from .run import Run
@@ -39,6 +40,7 @@ class Agent:
         helpers: list[str] | None = None,
         sandbox: Sandbox | None = None,
         notes: str = "",
+        check: Callable[[Any], list[str]] | None = None,
     ):
         self.run = run
         self.task = task
@@ -46,7 +48,8 @@ class Agent:
         self.depth = depth
         self.id = agent_id
         self.parent = parent
-        self.schema = schema
+        self.schema = schema or None
+        self.check = check
         self.toolbox = toolbox if toolbox is not None else run.toolbox
         self.helpers = list(helpers or [])
         self.sandbox = sandbox
@@ -54,6 +57,9 @@ class Agent:
         self.model: Model = run.model if depth == 0 else run.sub_model
         #: True when the answer came from a forced wrap-up turn
         self.forced: str | None = None
+        #: True when the answer is a prose reply rather than a submitted value
+        self.prose = False
+        self._ran_code = False
         self.steps = 0
         self._children = 0
         self._holds_slot = False
@@ -126,6 +132,7 @@ class Agent:
             notes=self.notes,
             problems=self.sandbox.problems,
         )
+        rebuilds = 0
         prose_replies = 0
         last_prose = ""
         final = False
@@ -157,18 +164,25 @@ class Agent:
                     "note", self.id, self.depth, message=f"repaired the code block: {', '.join(repairs)}"
                 )
             if code is None:
-                prose_replies += 1
-                last_prose = reply.text.strip() or last_prose
+                tool_call = is_tool_call(reply.text)
+                if not tool_call:  # markup for a tool that does not exist answers nothing
+                    prose_replies += 1
+                    last_prose = reply.text.strip() or last_prose
                 # A model that keeps answering in prose has answered. Take it,
-                # unless a schema says the answer must be structured.
-                if (prose_replies >= 2 or final) and self.schema is None and last_prose:
+                # unless a schema says the answer must be structured. One that
+                # has not looked at its data yet is more likely announcing
+                # what it will do, so it gets one more reminder.
+                patience = 2 if self._ran_code or not self.sandbox.context_size else 3
+                if (prose_replies >= patience or final) and not tool_call and self.schema is None and last_prose:
+                    self.prose = True
                     self.run.events.emit("note", self.id, self.depth, message="accepted a prose reply as the answer")
                     return last_prose
                 if final:
                     raise StepsExhausted(f"agent {self.id} did not submit an answer ({self.forced})")
-                message = prompts.no_code(step, cfg.max_steps)
+                message = prompts.no_code(step, cfg.max_steps, tool_call=tool_call)
                 continue
             prose_replies = 0
+            self._ran_code = True
 
             self.run.events.emit("cell.start", self.id, self.depth, step=step, code=code)
             result = await self.sandbox.run(code, self._on_call)
@@ -186,6 +200,10 @@ class Agent:
             )
             if result.submitted:
                 problems = validate(result.value, self.schema)
+                if not problems and self.check is not None and not final and rebuilds < 2:
+                    # Worth a correction or two, but never worth losing a schema-valid answer.
+                    problems = self.check(result.value)
+                    rebuilds += bool(problems)
                 if not problems:
                     return result.value
                 if final:
@@ -208,6 +226,8 @@ class Agent:
         started = time.monotonic()
         failed: dict[str, str] = {}
         try:
+            if msg.get("schema"):
+                check_schema(msg["schema"])
             if kind == "ask":
                 value = await self.run.ask(msg.get("prompt", ""), msg.get("data"), msg.get("schema"))
             elif kind == "ask_map":

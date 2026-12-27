@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Literal, Optional, TypedDict
+from typing import Any, Literal, Optional, TypedDict
 
 import pytest
 
@@ -194,7 +194,11 @@ def test_dataclass_and_typeddict_schemas():
 
 def test_unsupported_type_is_a_schema_error():
     with pytest.raises(SchemaError):
-        to_schema(object)
+        to_schema(complex)
+
+
+def test_object_allows_any_value():
+    assert to_schema(dict[str, object]) == to_schema(dict[str, Any])
 
 
 def test_validate_reports_paths():
@@ -259,6 +263,27 @@ def test_parse_json_reply_variants():
     assert parse_json_reply('Sure. The result is {"ok": true} as requested.') == {"ok": True}
     with pytest.raises(ValueError):
         parse_json_reply("no json here")
+
+
+def test_parse_json_reply_prefers_the_final_matching_value():
+    schema = {"type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"]}
+    assert parse_json_reply('<think>maybe {"count": 0}? no.</think>\n{"count": 7}') == {"count": 7}
+    assert parse_json_reply('Per item [3], the answer is {"count": 5}', schema) == {"count": 5}
+    assert parse_json_reply('First guess {"count": 1}. Checked again: {"count": 2}', schema) == {"count": 2}
+    drafts = '```json\n{"count": 1}\n```\nCorrected:\n```json\n{"count": 2}\n```'
+    assert parse_json_reply(drafts, schema) == {"count": 2}
+    assert parse_json_reply('{"count": 5} (see [1])') == {"count": 5}
+    with pytest.raises(ValueError):
+        parse_json_reply("[" * 100_000)
+
+
+def test_validator_follows_json_rules_where_python_differs():
+    assert validate(True, {"enum": [1, 2]}) != [] and validate(1, {"const": True}) != []
+    assert validate(1.0, {"enum": [1, 2]}) == []
+    assert validate({"a": 50}, {"properties": {"a": {"$ref": "#/$defs/N", "maximum": 10}}, "$defs": {"N": {}}}) != []
+    pattern = {"patternProperties": {"^x_": {"type": "integer"}}, "additionalProperties": False}
+    assert validate({"x_1": 1}, pattern) == []
+    assert validate({"x_1": "a"}, pattern) != [] and validate({"y": 1}, pattern) != []
 
 
 def test_code_with_a_mangled_opening_fence_is_salvaged():

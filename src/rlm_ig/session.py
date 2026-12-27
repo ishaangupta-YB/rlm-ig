@@ -14,10 +14,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import secrets
-from collections.abc import AsyncIterator, Iterable
+import tempfile
+from collections.abc import AsyncIterator, Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -100,8 +102,8 @@ class Session:
 
     async def _load(self, sandbox: Sandbox) -> None:
         assert self.path is not None
-        stamp = _stamp(self.path)
         try:
+            stamp = _stamp(self.path)
             saved = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RlmError(f"could not read the session file {self.path}: {exc}") from exc
@@ -124,9 +126,11 @@ class Session:
 
     def _saved_state(self) -> dict | None:
         """What a replacement worker starts from: the namespace as last saved."""
-        if self.path is None or self._stamp is None or _stamp(self.path) != self._stamp:
+        if self.path is None or self._stamp is None:
             return None
         try:
+            if _stamp(self.path) != self._stamp:
+                return None
             state = json.loads(self.path.read_text(encoding="utf-8")).get("state") or {}
         except (OSError, ValueError):
             return None
@@ -319,9 +323,23 @@ def _stamp(path: Path) -> tuple | None:
     """What changes whenever someone replaces or rewrites the file. None when there is no file."""
     try:
         info = path.stat()
-    except OSError:
+    except (FileNotFoundError, NotADirectoryError):  # any other error does not mean that there is no file
         return None
     return (str(path), info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _open_lock(folder: Path) -> tuple[int, Callable[[], None]]:
+    """A file to lock on behalf of ``folder``, and a call that locks it or raises ``OSError``."""
+    if os.name == "nt":  # a folder cannot be locked there, so a file in the temporary folder stands in for it
+        import msvcrt
+
+        key = hashlib.sha256(os.path.normcase(os.path.realpath(folder)).encode("utf-8", "surrogatepass")).hexdigest()
+        handle = os.open(os.path.join(tempfile.gettempdir(), f"rlm-{key[:16]}.lock"), os.O_RDWR | os.O_CREAT)
+        return handle, lambda: msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+    import fcntl
+
+    handle = os.open(folder, os.O_RDONLY)
+    return handle, lambda: fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 @contextlib.asynccontextmanager
@@ -333,14 +351,12 @@ async def _folder_lock(folder: Path) -> AsyncIterator[None]:
     """
     handle = None
     with contextlib.suppress(ImportError, OSError):
-        import fcntl
-
-        handle = os.open(folder, os.O_RDONLY)
+        handle, lock = _open_lock(folder)
         for _ in range(100):
             try:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock()
                 break
-            except BlockingIOError:
+            except (BlockingIOError, PermissionError):  # held by another process (POSIX, Windows)
                 await asyncio.sleep(0.02)
     try:
         yield

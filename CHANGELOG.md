@@ -133,7 +133,7 @@ Sandbox and sessions:
   hits. What cannot be saved or restored is reported and stays in the file.
 - A failed session save no longer loses the answer: the reason is in
   `result.note` and `session.save_error`. Two sessions on one file no longer
-  overwrite each other.
+  overwrite each other, on Windows too.
 - Ctrl-C in synchronous use stops the task.
 - A container that is too busy to notice its sandbox closing is removed.
 - `ask_map` and `delegate_map` raise `TypeError` for a string or dict passed as

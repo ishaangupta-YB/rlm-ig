@@ -11,8 +11,8 @@ Every agent, root or sub-agent, has its own REPL worker with its own namespace.
 | `context` | The task's data. |
 | `peek(value=None, name=None)` | Print a structural summary of a value. |
 | `grep(pattern, text=None, window=120, limit=50, flags=re.IGNORECASE, where=None)` | Regex search in a string or in nested data. |
-| `outline(value=None, depth=6)` | Print the merged structure of nested data. |
-| `leaves(value=None)` | Every `(path, value)` inside nested data. |
+| `outline(value=context, depth=None)` | Print the merged structure of nested data. |
+| `leaves(value=context)` | Every `(path, value)` inside nested data. |
 | `dig(value, path, default=None)` | The value at such a path. |
 | `chunk(text, size=20000, overlap=0, sep=None)` | Split a string or a list into pieces. |
 | `ask(prompt, data=None, *, schema=None)` | One sub-model call. |
@@ -91,18 +91,21 @@ Anything other than a str, dict, list or tuple raises `TypeError`.
 These are for JSON that is too large or too tangled to read. `outline` folds list items together, so ten thousand records print as one:
 
 ```text
->>> outline({'runs': [{'id': 1, 'log': 'a' * 5000}, {'id': 2, 'log': 'b' * 5000, 'error': 'timed out'}]})
-(top): object (10,011 chars, 100%)
-  runs: list, 2 items (10,011 chars, 100%)
-    [*]: object x2 (10,011 chars, 100%)
-      id: int x2  e.g. 1, 2
-      log: str x2 (10,000 chars, 100%)  e.g. 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..., 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...
-      error?: str  e.g. 'timed out'
+>>> runs = [{'id': i, 'state': 'done', 'log': 'step ok\n' * 600} for i in range(40)]
+>>> for r in runs[::10]: r.update(state='failed', error='timed out')
+>>> outline({'runs': runs})
+(top): object (192,274 chars, 100%)
+  runs: list, 40 items (192,274 chars, 100%)
+    [*]: object x40 (192,274 chars, 100%)
+      id: int x40  e.g. 0, 1
+      state: str x40  one of 'done' x36, 'failed' x4
+      log: str x40 (192,000 chars, 100%)  e.g. 'step ok\nstep ok\nstep ok\nstep ok\nstep ok\nstep ok\nstep ...
+      error?: str x4  one of 'timed out' x4
 ```
 
-Percentages are the share of all characters of actual data (keys, brackets and quotes are not counted), which shows where the text is. `error?` is a field that only some items have. A dict with many keys whose values all have one type is shown as `map keyed by data`. `peek` and the data summary in the first message include the same structure for nested data.
+Percentages are the share of all characters of actual data (keys, brackets and quotes are not counted), which shows where the text is. `error?` is a field that only some items have, and `one of` lists the values of a field that has only a few. Without `depth`, the outline goes as deep as fits on a page and says so when it leaves levels out. A dict with many keys whose values all have one type is shown as `map keyed by data`. `peek` and the data summary in the first message include the same structure for nested data.
 
-`leaves` yields `(path, value)` for every string, number, boolean and null. `dig` follows such a path and returns `default` when it leads nowhere.
+`leaves` yields `(path, value)` for every string, number, boolean and null. `dig` follows such a path and returns `default` when it leads nowhere. A path is a tuple such as `('runs', 0, 'log')`; a string raises `TypeError`.
 
 ```python
 texts = [v for path, v in leaves() if path[-1] == "text" and isinstance(v, str)]
@@ -169,7 +172,7 @@ tallies = ask_map("Count failures per service. Return {service: count}.", parts,
 answers = ask_map(["Question one", "Question two"])   # different prompts
 ```
 
-`ask_map(prompt, items)` applies one prompt to every item, as if by `ask(prompt, item)` for each. `ask_map([p1, p2, ...])` runs a list of independent prompts. The calls run in parallel up to `max_parallel`, and results come back in input order. An empty list returns `[]`. `ask_map("a string")` with no `items` raises `TypeError`. A `schema` applies to every item.
+`ask_map(prompt, items)` applies one prompt to every item, as if by `ask(prompt, item)` for each. `ask_map([p1, p2, ...])` runs a list of independent prompts. The calls run in parallel up to `max_parallel`, and results come back in input order. An empty list returns `[]`. `ask_map("a string")` with no `items` raises `TypeError`, and so does a string or a dict passed as `items`. A `schema` applies to every item.
 
 ### Batching
 
@@ -191,7 +194,7 @@ If some calls fail, their entries are `Failed` objects and the cell prints a lin
 ['OK', Failed('ModelError: upstream 500'), 'FINE']
 ```
 
-If every call fails, `ask_map` raises `SubcallError` instead, so a spent budget or a dead backend cannot hide.
+A call that is still running when its cell ends gets `SubcallError`. If every call fails, `ask_map` raises `SubcallError` instead, so a spent budget or a dead backend cannot hide.
 
 ## delegate
 

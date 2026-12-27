@@ -57,7 +57,7 @@ The scripted model estimates tokens from character counts, so the token figures 
 | --- | --- | --- |
 | `answer` | any | What was passed to `submit`: a string, number, bool, list, dict or `None`. `None` when the run failed. |
 | `status` | `str` | `"ok"`, `"partial"` or `"failed"`. |
-| `note` | `str` or `None` | For `partial`: why. For example `answer produced by a forced wrap-up (out of turns)`. |
+| `note` | `str` or `None` | For `partial`: why. For example `answer produced by a forced wrap-up (out of turns)`. For `ok`: something worth knowing, such as an answer the model gave without calling `submit`, or a session that could not be saved. |
 | `error` | `str` or `None` | For `failed`: `ErrorType: message`. |
 | `usage` | `Usage` | Totals for the whole run: `calls`, `input_tokens`, `output_tokens`, `cached_tokens`, `cost_usd` (`None` until some backend reports or estimates a price), and `total_tokens`. |
 | `usage_by_model` | `dict[str, Usage]` | The same, per model spec. |

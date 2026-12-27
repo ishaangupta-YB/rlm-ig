@@ -322,7 +322,7 @@ Select it with `-m mycli:some-model`. Each turn runs the command once. rlm-ig ad
 | `compact_at` | `300000` | Size at which older output is shortened. |
 | `window_chars`, `parallel` | `400000`, `4` | As above. |
 
-The program receives the system prompt and the conversation on stdin in this layout, and the reply is whatever it prints:
+The program receives the system prompt and the conversation on stdin, as UTF-8, in this layout, and the reply is whatever it prints:
 
 ```text
 <system prompt>

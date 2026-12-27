@@ -52,6 +52,8 @@ This will be 0.2.0, the first published version.
 ### Changed
 
 - Repeated `ask` calls on Claude Code reuse a process that is already started.
+- The system prompt tells the model to label many items in one careful pass
+  instead of repeating passes in other words.
 - When a class given as `schema` cannot be built from the answer, the model
   gets the error and up to two chances to correct it.
 - A plain-text answer that never went through `submit` is marked in
@@ -74,7 +76,11 @@ Backends:
 - OpenAI-compatible: truncated replies, errors inside a 200 response, malformed
   bodies and `Retry-After` dates are handled, and `timeout` covers the whole
   request instead of each read.
+- OpenAI-compatible: a rate-limited or overloaded endpoint is retried for up to
+  two minutes (`rate_limit_wait`), because most limits are counted per minute.
+  Blank replies are retried too.
 - Missing Anthropic credentials give a one-line message, not a traceback.
+- Generic commands: a Python program exchanges UTF-8 whatever the locale is.
 - A hung request no longer keeps the process alive after a timeout.
 
 Schemas and answers:
@@ -89,9 +95,13 @@ Schemas and answers:
 - Replies with stray tool-call markup (such as `</parameter>`) or an unclosed code
   block followed by prose are repaired before running, instead of failing with a
   SyntaxError and costing a turn. Repairs are reported as a `note` in the trace.
+- A native tool call written out as text is never taken for the answer. The
+  model is told how to do the same step in Python.
+- `object` in a type used as `schema` means any value, like `Any`.
 
 Command line:
 
+- `result.note` is printed to stderr, also with `-q`.
 - The model, schema and output folder are checked before stdin is read or a
   model is called.
 - An answer with characters the terminal cannot show is escaped instead of
@@ -114,7 +124,8 @@ Sandbox and sessions:
 - Host calls no longer reset a cell's time limit: a loop of quick calls is
   stopped like any other runaway cell.
 - A run that is cancelled or times out during a call leaves its sandbox and
-  session usable, and a session cancelled this way is still saved.
+  session usable, and a session cancelled this way is still saved. This holds
+  in a container and on Windows too, where a cell cannot be interrupted.
 - A worker that dies is always reported to the model. After a crash in a
   restored session, the saved variables come back instead of an empty namespace
   overwriting the file.
@@ -127,8 +138,9 @@ Sandbox and sessions:
 - A container that is too busy to notice its sandbox closing is removed.
 - `ask_map` and `delegate_map` raise `TypeError` for a string or dict passed as
   the list of items, instead of looping over its characters or keys.
-- On Windows, processes started by a killed worker are stopped with it, and a
-  memory limit that cannot be applied is reported.
+- A memory limit that cannot be applied (macOS, Windows) is reported instead of
+  silently ignored. On Windows, processes started by a killed worker are
+  stopped with it.
 
 Tools, MCP and traces:
 

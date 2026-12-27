@@ -220,7 +220,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
 <body>
 <div class="wrap">
 <nav class="toc" aria-label="Contents">
-  <div class="eyebrow">rlm-ig · main @ 0868b50</div>
+  <div class="eyebrow">rlm-ig</div>
   <ol id="toc">
     <li><a href="#replay">Watch a run</a></li>
     <li><a href="#problem">The problem it solves</a></li>
@@ -321,7 +321,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
     </div>
     <div class="card"><h4><span class="dot d-host"></span>rlm-ig <span class="chip c-host">real run from the README</span></h4>
       <div class="flow">
-        <div>system prompt (4,070 chars, the same for every agent) + question + a summary of <code>context</code> under 1,300 chars</div>
+        <div>system prompt (about 5,000 chars, the same for every agent) + question + a summary of <code>context</code> under 1,300 chars</div>
         <div class="arrow">↓ code, not reading</div>
         <div class="ok">the model writes a regex and counts in Python; the REPL scans all 1,999 lines in milliseconds</div>
         <div class="arrow">↓ submit</div>
@@ -691,7 +691,7 @@ context: str, 2,432,029 chars, 40,000 lines
       <tr><td><code>Scripted</code></td><td>Canned replies or a function; used by tests and <code>rlm demo</code></td><td>in-process</td><td>n/a</td><td class="num">16</td></tr>
     </tbody></table></div>
   <div class="grid2" style="margin-top:18px">
-    <div class="callout"><b>Why one fixed system prompt matters</b><p>Every agent in a tree, root and sub-agents, gets the identical 4,070-character <code>SYSTEM</code> string. Everything that varies (task, data summary, tools, schema, limits, depth) goes in the first user message. On a provider that caches by prefix, the system prompt is paid for once and read from cache by every other agent in the run.</p></div>
+    <div class="callout"><b>Why one fixed system prompt matters</b><p>Every agent in a tree, root and sub-agents, gets the identical <code>SYSTEM</code> string of about 5,000 characters. Everything that varies (task, data summary, tools, schema, limits, depth) goes in the first user message. On a provider that caches by prefix, the system prompt is paid for once and read from cache by every other agent in the run.</p></div>
     <div class="callout"><b>Model choice is the main cost lever</b><p>The root decides what to do and writes code; sub-models only read. <code>model="claude-code:sonnet", sub_model="claude-code:haiku"</code> is the README's first recommended optimisation. Pricing for estimates lives in <code>models/pricing.py</code> and can be overridden per model under <code>[pricing]</code>.</p></div>
   </div>
 </section>
@@ -806,7 +806,7 @@ Variables and functions defined so far:
   <div class="grid2" style="margin-top:20px">
     <div class="prose">
       <h3>Where the tokens go</h3>
-      <p>Every agent pays a system prompt of about 1,000 tokens (4,070 chars ÷ 4), cached after the first agent on caching backends. Each turn re-sends the conversation; Claude Code and the Anthropic backend serve most of it from cache, which is why the OpenSSH run shows 6.8k of 11k input tokens cached. Cell output is capped at 8,000 chars per turn, so a model that prints carelessly cannot blow up the context. Sub-calls pay for exactly the data the code selected.</p>
+      <p>Every agent pays a system prompt of about 1,250 tokens (5,000 chars ÷ 4), cached after the first agent on caching backends. Each turn re-sends the conversation; Claude Code and the Anthropic backend serve most of it from cache, which is why the OpenSSH run shows 6.8k of 11k input tokens cached. Cell output is capped at 8,000 chars per turn, so a model that prints carelessly cannot blow up the context. Sub-calls pay for exactly the data the code selected.</p>
       <p>So the cost of a run scales with the number of turns and the amount of data the code chooses to read, not with the size of <code>context</code>. That is the real saving, and it is why a 3.7 MB file cost $0.0008 in the README's measurements.</p>
       <h3>Where the time goes</h3>
       <p>A turn through Claude Code takes 1 to 3 seconds with Haiku. The REPL is not the bottleneck: scanning 100 MB of text in a cell takes under a second. A 5-turn run is therefore 5 to 15 seconds before sub-calls. A single-call baseline would be one round trip.</p>
@@ -856,11 +856,10 @@ Variables and functions defined so far:
       <li>Size memory: about 200 MB per live Claude Code process, about 20 MB plus the context per REPL worker.</li>
       <li>Prefer tasks whose answers code can verify, and log the trace path with every answer.</li></ul></div>
     <div class="card"><h4>What has not been proven yet</h4><ul>
-      <li>The Anthropic and OpenAI-compatible backends were tested against local servers that speak the wire formats, not against the live services (README, Known limits).</li>
-      <li>The MCP client was tested against conformance fakes, not third-party servers.</li>
-      <li>opencode was not run end to end on a hosted provider.</li>
-      <li>Podman, native Windows and arm64 hardware are untested.</li>
-      <li>All measured numbers come from one sandbox with Claude Haiku as both root and sub-model. Larger models change latency and cost.</li></ul></div>
+      <li>The live checks were small: one task per backend and per MCP server (README, Known limits). They show that the connections work, not how well every model does.</li>
+      <li>The Anthropic backend ran against another provider's Anthropic-format endpoint, not against Anthropic's own API.</li>
+      <li>The Podman preset was run by hand and is not part of CI.</li>
+      <li>The speed and cost figures on this page come from one machine with Claude Haiku as both root and sub-model. Larger models change latency and cost.</li></ul></div>
   </div>
 </section>
 

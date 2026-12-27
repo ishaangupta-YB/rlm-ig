@@ -196,6 +196,8 @@ Any other failure, such as a mistyped flag in a custom `sandbox.launcher`, shows
 
 ### `The REPL process stopped (...). It was restarted: `context` is back, but every other variable is gone.`
 
+In a saved session the message says that the saved variables are back too, and only newer ones are gone. "This cell was not run" means the worker had already died before the cell started.
+
 The worker died (a crash, `os._exit`, the memory limit, a kill), or a cell ignored its time limit, or a cell ran past `cell_timeout` under a [launcher](security.md#real-isolation-with-a-launcher), where it cannot be interrupted. The model is told and normally recomputes. If this happens on legitimate work, raise `cell_timeout` or `sandbox.memory_mb`, or have the model do less per cell.
 
 ### `Interrupted: the cell ran past its time limit and was stopped. Variables are intact.`

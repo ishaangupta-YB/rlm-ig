@@ -90,7 +90,8 @@ class _CommandChat(StatelessChat):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 cwd=workdir,
-                env={**os.environ, **self.model.env, "PWD": workdir},
+                # Prompt and reply are UTF-8; a Python program would use the locale's encoding.
+                env={"PYTHONIOENCODING": "utf-8", **os.environ, **self.model.env, "PWD": workdir},
                 start_new_session=(os.name == "posix"),
             )
             procs.track(proc.pid, group=True)

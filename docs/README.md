@@ -2,7 +2,7 @@
 
 rlm-ig runs recursive language models. Instead of pasting a large document into a prompt, it loads the data into a Python REPL as the variable `context`. The model writes code to explore it, can call smaller models and sub-agents from that code, and finishes with `submit(value)`.
 
-Developed and tested on Linux. macOS should behave the same. On Windows, use WSL.
+Tested on Linux and macOS. On Windows, use WSL; see [Known limits](../README.md#known-limits).
 
 ## Pages
 

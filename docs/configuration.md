@@ -83,7 +83,7 @@ These are the fields of `[sandbox]` in a file, or of `rlm.SandboxOptions` in Pyt
 | `env` | `dict[str, str]` | `{}` | Environment variables to set in the worker. |
 | `pass_env` | `list[str]` | `[]` | Names of your environment variables to pass through to the worker, in addition to the built-in allowlist. |
 | `inherit_env` | `bool` | `False` | Pass the whole environment, credentials included. |
-| `memory_mb` | `int` or `None` | `None` | Address-space limit for the worker, in megabytes. |
+| `memory_mb` | `int` or `None` | `None` | Address-space limit for the worker, in megabytes. Linux only; see [Security](security.md). |
 | `cell_timeout` | `float` | `120.0` | Overwritten by the top-level `cell_timeout`. Set it there. |
 | `capture_limit` | `int` | `200000` | Characters of a cell's output kept at each end. The middle is dropped. |
 | `workdir` | `str` or `None` | `None` | A fixed working directory shared by all workers, not deleted afterwards. `None` gives each agent its own temporary directory. |

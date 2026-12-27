@@ -241,7 +241,6 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
     <li><a href="#rag">RAG, triage, small models</a></li>
     <li><a href="#enterprise">Enterprise and production</a></li>
     <li><a href="#stress">Weak points</a></li>
-    <li><a href="#origins">Where the idea comes from</a></li>
   </ol>
 </nav>
 
@@ -328,7 +327,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
         <div class="arrow">↓ submit</div>
         <div class="ok">183.62.140.253: 286, 187.141.143.180: 80, 103.99.0.122: 46, 112.95.230.3: 26, 5.188.10.180: 18</div>
       </div>
-      <p>3 calls, 11k input tokens (6.8k served from cache), 665 output tokens, $0.0013, 5.9 s on Claude Code with Haiku. I re-ran the grep pipeline from the README on the same file and got the same five counts.</p>
+      <p>3 calls, 11k input tokens (6.8k served from cache), 665 output tokens, $0.0013, 5.9 s on Claude Code with Haiku. The grep pipeline in the README gives the same five counts.</p>
     </div>
   </div>
 
@@ -339,7 +338,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
         <div class="bar-row"><div class="lab">rlm-ig, measured<small>3 calls, Claude Code + Haiku</small></div><div class="bar-track"><div class="bar" style="width:15.2%" data-tip="11,000 input tokens across 3 calls, of which 6,800 were cache reads. 665 output tokens. Reported cost $0.0013."><span class="bar-val">11,000 tokens (6,800 cached)</span></div></div></div>
       </div>
     </div>
-    <figcaption>Input tokens for one question over <code>OpenSSH_2k.log</code> from Loghub. The striped bar is an estimate, the solid bar is the measured run quoted in the README. The bigger win is not tokens, it is that the answer was computed instead of guessed.</figcaption>
+    <figcaption>Input tokens for one question over <code>OpenSSH_2k.log</code>. The striped bar is an estimate, the solid bar is the measured run quoted in the README. The bigger win is not tokens, it is that the answer was computed instead of guessed.</figcaption>
   </figure>
 
   <div class="callout amber" style="margin-top:18px"><b>The core trade</b><p>A plain call spends tokens to read data once, in one pass, and answers immediately. rlm-ig spends extra turns (each one a round trip of 1 to 3 seconds) to avoid reading most of the data at all. That trade pays off when the data is large and the question can be answered by code. It loses when the data is small or the question needs every word read.</p></div>
@@ -813,10 +812,9 @@ Variables and functions defined so far:
       <p>A turn through Claude Code takes 1 to 3 seconds with Haiku. The REPL is not the bottleneck: scanning 100 MB of text in a cell takes under a second. A 5-turn run is therefore 5 to 15 seconds before sub-calls. A single-call baseline would be one round trip.</p>
     </div>
     <div class="prose">
-      <h3>What the research says</h3>
-      <p>The paper rlm-ig implements (Zhang, Kraska and Khattab, arXiv:2512.24601) reports that RLMs handle inputs about two orders of magnitude beyond the model's window and beat base models and common long-context scaffolds on four long-context benchmarks, at comparable or lower median cost per query. Commentary on the paper reports that the cost distribution has a long tail: most queries are cheap, a few are several times more expensive.</p>
-      <p>A later reproduction (arXiv:2603.02615, "Think, But Don't Overthink") found RLMs slow and expensive in practice, with per-query latencies of 89 and 344 seconds in its settings, and found that going to depth 2 made models overthink and spawn excessive sub-calls. Another reading of the paper notes that the REPL-only ablation, with no sub-calls, already captures much of the gain on some tasks, which suggests the REPL matters more than the recursion for those.</p>
-      <p>My read: the REPL plus code-for-exact-work idea is the durable part. Deep recursion is the speculative part. rlm-ig's defaults lean on the durable part (batching, cheap sub-models, a pass-through guard) but still allow depth 2 by default, which the reproduction suggests is risky.</p>
+      <h3>What the published evidence says</h3>
+      <p>Published tests of recursive language models report gains over the bare model on long-context benchmarks, at a similar or lower median cost per query (<a href="https://arxiv.org/abs/2512.24601" rel="noopener">arXiv:2512.24601</a>). A later study found them slow and sometimes expensive, and found that a second level of recursion could make models overthink and spawn too many calls (<a href="https://arxiv.org/abs/2603.02615" rel="noopener">arXiv:2603.02615</a>).</p>
+      <p>The durable part is the REPL and code for exact work. Deep recursion is the speculative part. The defaults lean on the first (batching, cheap sub-models, a pass-through guard) and still allow two levels of sub-agents. Set <code>max_depth = 1</code> if your model over-delegates.</p>
     </div>
   </div>
 </section>
@@ -827,7 +825,7 @@ Variables and functions defined so far:
   <div class="grid3">
     <div class="card"><h4>Can it replace RAG?</h4><p><b>No, not in general.</b> RAG answers "find the few relevant passages among millions" in milliseconds from a prebuilt index, and amortises indexing over many queries. rlm-ig has no index, explores per question, and holds the data in one process's memory.</p><p>They fit together. Give the model your retriever as a tool (the docstring example in <code>tools/__init__.py</code> is literally <code>kb_search(query, k)</code>) and let rlm-ig do the part RAG is bad at: counting, comparing and checking across the retrieved set. Where the whole relevant dataset fits in RAM (one customer's tickets, one incident's logs, one contract folder) and questions are aggregations, rlm-ig can replace a RAG pipeline you would otherwise have to build.</p></div>
     <div class="card"><h4>Can it do triage?</h4><p><b>Batch triage, yes. Online triage, no.</b> <code>ask_map</code> with a schema is a ready-made bulk classifier: the README's 300-ticket run got 296 right in 23 s for $0.028. That suits backlog sorting, weekly theme reports, and labelling data to train a cheaper classifier.</p><p>Classifying each ticket as it arrives is a single cheap call with a fixed prompt. Wrapping it in an agent loop adds turns and seconds for nothing. Use rlm-ig to find the categories and rules; use a plain call or a small model in the hot path.</p></div>
-    <div class="card"><h4>Small or local models</h4><p>I read "jev model" in your question as a small, cheap or local model; tell me if you meant something else. Ollama and any OpenAI-compatible server work out of the box (<code>ollama:&lt;model&gt;</code>).</p><p>The root model has to write correct Python every turn, and that is where small models struggle: the README notes Haiku sometimes replies without a code block or with a mangled one, which is why the repair code exists. The sensible split is a capable root and a small <code>sub_model</code> for <code>ask_map</code> reading work. The paper also reports a post-trained 8B model (based on Qwen3-8B) that was trained to work recursively, so small models can do this when trained for it.</p></div>
+    <div class="card"><h4>Small or local models</h4><p>Ollama and any OpenAI-compatible server work out of the box (<code>ollama:&lt;model&gt;</code>).</p><p>The root model has to write correct Python every turn, and that is where small models struggle: the README notes Haiku sometimes replies without a code block or with a mangled one, which is why the repair code exists. The sensible split is a capable root and a small <code>sub_model</code> for <code>ask_map</code> reading work. </p></div>
   </div>
 </section>
 
@@ -839,7 +837,7 @@ Variables and functions defined so far:
     <thead><tr><th>Use case</th><th>How the primitives map</th><th>Evidence in the repo</th></tr></thead>
     <tbody>
       <tr><td>Incident forensics over logs</td><td><code>grep</code> and <code>Counter</code> for error clusters and timelines, <code>ask_map</code> to explain unusual lines, schema for a postmortem record</td><td>Measured: planted line in 488 KB and 3.7 MB logs, exact, 2 to 4 calls</td></tr>
-      <tr><td>Security review (SSH, web access logs)</td><td>Regex extraction, ranking, <code>ask</code> to label attack types with evidence lines</td><td>Real run on Loghub OpenSSH, counts verified against grep</td></tr>
+      <tr><td>Security review (SSH, web access logs)</td><td>Regex extraction, ranking, <code>ask</code> to label attack types with evidence lines</td><td>Real run on a public SSH log, counts verified against grep</td></tr>
       <tr><td>Support backlog triage and theme mining</td><td><code>ask_map</code> with a category schema, code to aggregate</td><td>Measured: 296 of 300 correct, 22 calls, $0.028</td></tr>
       <tr><td>Contract and policy comparison</td><td><code>-f contracts/</code> gives a dict of path to text; <code>delegate_map</code> per document; schema for clause tables</td><td>README example task; the 6-document expense run below uses the same pattern</td></tr>
       <tr><td>Finance and expense audit</td><td>One sub-agent per department document, typed answer per department</td><td>Measured: 6 documents, 519 KB, exact, 16 calls, $0.0065</td></tr>
@@ -869,40 +867,22 @@ Variables and functions defined so far:
 <!-- ============================================================ STRESS -->
 <section id="stress">
   <div class="sec-head"><div class="eyebrow">Critique</div><h2>Weak points in the design</h2>
-  <p class="lede">The codebase is careful and unusually well documented. These are the places I would push on before relying on it in production.</p></div>
+  <p class="lede">Know these before relying on it in production.</p></div>
   <div class="tbl"><table>
-    <thead><tr><th>Issue</th><th>Why it matters</th><th>What I would change</th></tr></thead>
+    <thead><tr><th>Issue</th><th>Why it matters</th><th>What to do about it</th></tr></thead>
     <tbody>
-      <tr><td>Every <code>ask</code> on Claude Code starts a new CLI process</td><td><code>ClaudeCode</code> does not override <code>Model.complete()</code>, so each sub-call creates a chat, spawns <code>claude -p</code> (about 200 MB), sends one message and closes it. Batching hides this for <code>ask_map</code>, but a loop of single <code>ask</code> calls pays start-up every time.</td><td>A small pool of warm processes for one-shot calls, or route sub-calls to an API backend by default.</td></tr>
-      <tr><td>Default <code>max_depth = 2</code></td><td>The paper ran depth 1 and the reproduction reports depth 2 causes overthinking and runaway sub-calls. The pass-through guard covers only <code>delegate</code>, not <code>delegate_map</code>.</td><td>Default to 1; make depth 2 opt-in.</td></tr>
-      <tr><td>Prose accepted as the answer</td><td>Two prose replies in a row become the final answer when there is no schema. A model asking a clarifying question twice ends the run with that question as the "answer".</td><td>Mark such results <code>partial</code>, or require a schema in library use.</td></tr>
+      <tr><td>Every <code>ask</code> on Claude Code needs its own CLI process</td><td>Each question must start from a clean conversation, and a process takes about 200 MB. One started process is kept ready for the next question, and shutdown happens in the background, so start-up is mostly hidden. The memory cost stays.</td><td>Prefer <code>ask_map</code>, which batches, or use an API backend as <code>sub_model</code>.</td></tr>
+      <tr><td>Default <code>max_depth = 2</code></td><td>A second level of sub-agents can make a model over-delegate. The pass-through guard covers only <code>delegate</code>, not <code>delegate_map</code>.</td><td>Set <code>max_depth = 1</code> when traces show needless sub-agents.</td></tr>
+      <tr><td>Prose can be accepted as the answer</td><td>Without a schema, a model that keeps replying in plain text ends the run with that text. It is reminded first, once more if it has not looked at the data yet, and <code>result.note</code> says that <code>submit</code> was never called.</td><td>Check <code>result.note</code>, or pass a schema.</td></tr>
       <tr><td><code>timeout</code> is checked between calls</td><td>One long cell can overshoot; the hard stop is at <code>timeout × 1.5 + 30</code>.</td><td>Fine for batch jobs; document it as soft for SLAs.</td></tr>
-      <tr><td><code>max_usd</code> is only as good as the cost signal</td><td>Under a subscription it caps a hypothetical bill; on backends without cost or a price entry it does nothing (a note is emitted, not an error).</td><td>Option to fail fast when <code>max_usd</code> is set and cost is unknown.</td></tr>
-      <tr><td>Data handed to sub-agents goes through JSON</td><td><code>delegate</code> data is reduced with <code>jsonable()</code>, so non-JSON objects become their <code>repr</code>, and big slices cross the pipes twice (worker to host to child worker).</td><td>Acceptable; worth a warning when a <code>repr</code> fallback happens.</td></tr>
-      <tr><td>Batching shares attention</td><td>Up to 16 items share one call; one confusing item can make the whole batch fail validation and fall back to 16 single calls.</td><td>Split a failed batch in halves before going to singles.</td></tr>
-      <tr><td>Context lives in one process</td><td>The worker holds the whole context in RAM, and the host keeps it too so it can restart a crashed worker. There is no streaming or on-disk mode.</td><td>A file-backed or memory-mapped context for very large inputs.</td></tr>
+      <tr><td><code>max_usd</code> is only as good as the cost signal</td><td>Under a subscription it caps a hypothetical bill. Cost is known when a reply arrives, so calls in flight can finish past the limit. On a backend with no cost, price entry or price list it does nothing, and a note says so.</td><td>Set <code>max_calls</code> and <code>max_tokens</code> as well.</td></tr>
+      <tr><td>Data handed to sub-agents goes through JSON</td><td>Objects that are not JSON arrive as their <code>repr</code>, and big slices cross the pipes twice (worker to host to child worker).</td><td>Pass plain strings, lists and dicts.</td></tr>
+      <tr><td>Batching shares attention</td><td>Up to 16 small items share one call. When a batched reply is unusable twice in a row, each item gets a call of its own.</td><td>Set <code>ask_batch = 1</code> when per-item accuracy matters more than speed.</td></tr>
+      <tr><td>Context lives in memory</td><td>The worker holds the whole context in RAM, and the host keeps it too so it can restart a crashed worker. There is no streaming or on-disk mode.</td><td>Split inputs that do not fit in memory.</td></tr>
     </tbody></table></div>
 </section>
 
-<!-- ============================================================ ORIGINS -->
-<section id="origins">
-  <div class="sec-head"><div class="eyebrow">Lineage</div><h2>Where the idea comes from</h2>
-  <p class="lede">The repo cites two sources. The method comes from the Recursive Language Models paper by Alex L. Zhang, Tim Kraska and Omar Khattab (MIT CSAIL, arXiv:2512.24601). The example data comes from Loghub (Zhu et al., ISSRE 2023). The README states rlm-ig is an independent implementation, not affiliated with the authors.</p></div>
-  <div class="tbl"><table>
-    <thead><tr><th>Paper and its reference code</th><th>rlm-ig</th></tr></thead>
-    <tbody>
-      <tr><td>Prompt stored as a variable in a Python REPL</td><td><code>context</code> in a separate worker process</td></tr>
-      <tr><td><code>llm_query(...)</code> for recursive sub-calls</td><td><code>ask</code>, <code>ask_map</code>, <code>delegate</code>, <code>delegate_map</code></td></tr>
-      <tr><td><code>FINAL(...)</code> / <code>FINAL_VAR(name)</code> to answer</td><td><code>submit(value)</code>, validated against a schema</td></tr>
-      <tr><td>Max recursion depth of one in experiments</td><td><code>max_depth = 2</code> by default</td></tr>
-      <tr><td>Sub-calls are blocking; the prompt advises batching chunks by hand</td><td>Parallel <code>*_map</code> with automatic batching in the engine</td></tr>
-      <tr><td>Blog lists no prefix caching as a limitation</td><td>One shared system prompt, long-lived Claude Code processes, cache breakpoints on the Anthropic API</td></tr>
-      <tr><td>Reference REPL runs in-process with restricted builtins by default</td><td>Real subprocess, optional Docker isolation</td></tr>
-    </tbody></table></div>
-  <p class="lede" style="margin-top:14px">The official code is <a href="https://github.com/alexzhang13/rlm" rel="noopener">github.com/alexzhang13/rlm</a>, with a smaller <a href="https://github.com/alexzhang13/rlm-minimal" rel="noopener">rlm-minimal</a> and the original <a href="https://alexzhang13.github.io/blog/2025/rlm/" rel="noopener">blog post</a>. rlm-ig does not mention them, but its design choices line up closely with the limitations they list.</p>
-</section>
-
-<footer>Built from the source on <code>main</code> at commit 0868b50 (version 0.2.0). Numbers marked as measured come from the repository's README and GUIDE; the replay is a real <code>rlm demo</code> run; the OpenSSH counts were re-checked against the public Loghub file. Research claims come from the paper's abstract and published commentary: <a href="https://arxiv.org/abs/2512.24601">arXiv:2512.24601</a>, <a href="https://alexzhang13.github.io/blog/2025/rlm/">the authors' blog post</a>, <a href="https://arxiv.org/abs/2603.02615">the reproduction study</a>, <a href="https://luna-shi.github.io/blog/readings-rlm-recursive-language-model/">a reading of the ablations</a>, and <a href="https://www.danilchenko.dev/posts/recursive-language-models/">practitioner notes on RLM versus RAG</a>.</footer>
+<footer>Numbers marked as measured come from the README and GUIDE. The replay is a real <code>rlm demo</code> run.</footer>
 </main>
 </div>
 <div class="tip" id="tip" role="tooltip"></div>

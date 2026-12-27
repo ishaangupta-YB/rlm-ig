@@ -159,7 +159,7 @@ A server table has exactly one of `command` (stdio) or `url` (HTTP). Otherwise r
 
 ### What the model gets
 
-Each MCP tool becomes a function named `<server>_<tool>`. Characters that are not valid in a Python name become `_`, so the tool `list-items` on server `calc` is `calc_list_items`. The function takes keyword arguments only. Its description is the tool's description followed by the parameter descriptions, and its signature is built from the tool's input schema. For a server named `calc` with an `add` tool, the model sees:
+Each MCP tool becomes a function named `<server>_<tool>`. Characters that are not valid in a Python name become `_`, so the tool `list-items` on server `calc` is `calc_list_items`. If two tools of one server end up with the same name, the second gets `_2`. The function takes keyword arguments only. Its description is the tool's description followed by the parameter descriptions, and its signature is built from the tool's input schema. For a server named `calc` with an `add` tool, the model sees:
 
 ```text
 def calc_add(*, a: int, b: int) -> Any
@@ -169,7 +169,7 @@ def calc_add(*, a: int, b: int) -> Any
         a: first addend
 ```
 
-JSON Schema types are shown as `str`, `int`, `float`, `bool`, `list`, `dict` or `Any`. Optional parameters are shown with `= None`, and a parameter set to `None` is left out of the request. Calling with positional arguments raises `ToolError: calc_add takes keyword arguments only: calc_add(*, a: int, b: int) -> Any`.
+JSON Schema types are shown as `str`, `int`, `float`, `bool`, `list`, `dict` or `Any`. Optional parameters are shown with `= None`, and a parameter set to `None` is left out of the request. A parameter whose name is not a Python name, such as `user-id`, is passed as `calc_find(**{"user-id": "7"})`, and the description says so. Calling with positional arguments raises `ToolError: calc_add takes keyword arguments only: calc_add(*, a: int, b: int) -> Any`.
 
 The result is converted for Python:
 
@@ -190,7 +190,7 @@ MCP server 'calc' has no tool named nope
 MCP server 'calc' could not be initialised: [Errno 111] Connection refused
 ```
 
-A request that times out or loses its server at call time raises `ToolError` in the model's code: `calc_add: MCP server 'calc' did not answer (...)`.
+A request that times out or loses its server at call time raises `ToolError` in the model's code: `calc_add: MCP server 'calc' did not answer (...)`. `timeout` covers the whole request, including an event stream that stays open. A stdio reply longer than 64 MB fails its call. A stdio server that has exited is not started again, so later calls to it fail at once. An HTTP server that no longer knows its session (status 404) gets a new `initialize`, once, and the request is sent again.
 
 MCP tools are ordinary host tools. They count toward the compact listing after 12, they are inherited by sub-agents, they can be restricted with `delegate(tools=[...])`, and they appear in traces like any tool.
 

@@ -39,11 +39,11 @@ If you use Claude Code and an `ANTHROPIC_API_KEY` is exported, the CLI may use t
 
 ### `the anthropic backend needs the Anthropic SDK`
 
-Run `pip install "rlm-ig[anthropic]"`. Default-backend detection only checks that `ANTHROPIC_API_KEY` is set, not that the SDK is installed.
+Run `pip install "rlm-ig[anthropic]"`. Automatic detection skips this backend when the SDK is missing, so you only see this message when you name an `anthropic:` model yourself.
 
-### A `TypeError: Could not resolve authentication method` traceback from the Anthropic backend
+### `no usable Anthropic credentials`
 
-With the SDK version we tested, running `anthropic:...` with no credentials raises this `TypeError` from inside the SDK, and the CLI prints a Python traceback instead of a one-line message. It means no API key was found. Set `ANTHROPIC_API_KEY`, or `api_key_env` in `[providers.anthropic]`.
+No API key was found. Set `ANTHROPIC_API_KEY`, or `api_key_env` in `[providers.anthropic]`.
 
 ### `unknown model 'x'. Use 'provider:model' with a provider from: ...`
 
@@ -109,6 +109,7 @@ On the CLI the exit code is 2. The answer is real but may be incomplete, and the
 
 - `rlm.run("...", max_usd=None)` does nothing: `None` overrides are ignored. To remove a limit, pass `config=rlm.Config(max_usd=None)`.
 - A backend that reports no cost cannot be limited by `max_usd`. rlm-ig prints `note: ... does not report cost, so max_usd cannot be enforced for it; max_calls and max_tokens still apply (add a [pricing] entry to estimate cost)`. Add a `[pricing."model-id"]` entry. See [Backends](backends.md#pricing-and-cost).
+- Cost is known only when a reply arrives, so the calls already in flight (at most `max_parallel`) can finish past the limit.
 - A run using `config=` reads no `rlm.toml` and no environment variables.
 - `[sandbox] cell_timeout` in a file has no effect. Set `cell_timeout` at the top level.
 

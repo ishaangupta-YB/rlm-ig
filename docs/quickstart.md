@@ -121,7 +121,7 @@ The model's wording, the number of turns and the cost will differ from run to ru
 - `-q` prints only the answer. `-v` also shows the code and output of every step.
 - The exit code is 0 for `ok`, 2 for `partial`, 1 for `failed` or an error, and 130 after Ctrl-C.
 
-`-f` takes a file or a directory and can be repeated. `.json`, `.jsonl`, `.csv` and `.tsv` files become structured values, other files become text, and a directory becomes a dict of relative path to text. Without `-f`, `rlm` reads stdin if it is piped:
+`-f` takes a file, a directory or a `.zip` and can be repeated. `.json`, `.jsonl`, `.csv` and `.tsv` files become structured values, other files become text, and a directory or archive becomes a dict of relative path to text. Without `-f`, `rlm` reads stdin if it is piped:
 
 ```bash
 cat server.log | rlm "Summarise the outage"

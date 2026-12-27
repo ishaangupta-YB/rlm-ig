@@ -152,7 +152,7 @@ class Invoice(pydantic.BaseModel):
     total: float
 ```
 
-`result.answer` is always the plain validated value (a dict for objects). `result.parsed` is an instance of the class for dataclasses and Pydantic v2 models, and `None` for everything else, or if building the instance fails. Dataclasses are built at every level: a field typed `list[Incident]`, `tuple[Incident, ...]`, `dict[str, Incident]` or `Incident | None` holds `Incident` instances. `TypedDict`, `Literal` and enum-typed values stay as the plain JSON values. With a scripted model that submits a matching value, the results are:
+`result.answer` is always the plain validated value (a dict for objects). `result.parsed` is an instance of the class for dataclasses and Pydantic v2 models, and `None` for everything else. If the class cannot be built from the answer (a Pydantic validator rejects it, say), the model gets the error and up to two chances to correct the answer. After that `parsed` is `None` and `result.note` says why. Dataclasses are built at every level: a field typed `list[Incident]`, `tuple[Incident, ...]`, `dict[str, Incident]` or `Incident | None` holds `Incident` instances. `TypedDict`, `Literal` and enum-typed values stay as the plain JSON values. With a scripted model that submits a matching value, the results are:
 
 ```text
 {'type': 'object', 'properties': {'n': {'type': 'integer'}}, ...} -> ok {'n': 3} None
@@ -172,7 +172,7 @@ The schemas that dataclasses, `TypedDict` and type hints produce are, for exampl
 
 An unsupported type raises `SchemaError` from `run` before anything starts.
 
-The checker is built in and has no dependencies. It covers `type`, `enum`, `const`, string length and `pattern`, numeric bounds and `multipleOf`, array `items`, `prefixItems`, size and uniqueness, object `properties`, `required`, `additionalProperties` and size, local `$ref`, and `allOf`, `anyOf`, `oneOf` and `not`. Unknown keywords are ignored rather than rejected.
+The checker is built in and has no dependencies. It covers `type`, `enum`, `const`, string length and `pattern`, numeric bounds and `multipleOf`, array `items`, `prefixItems`, size and uniqueness, object `properties`, `required`, `additionalProperties` and size, `patternProperties`, local `$ref`, and `allOf`, `anyOf`, `oneOf` and `not`. Keywords it does not check, such as `format`, `if` and `contains`, are ignored. A schema that is itself broken (an unknown `type`, a pattern Python cannot compile, a `$ref` that leads nowhere) raises `SchemaError` from `run` before anything starts.
 
 A schema also applies to `ask`, `ask_map`, `delegate` and `delegate_map` calls that pass one. See [REPL API](repl-api.md).
 
@@ -256,17 +256,23 @@ One live REPL across several tasks. Everything about it is in [Sessions](session
 rlm.load(path) -> Any
 ```
 
-Reads one file or directory into a value suitable as `context`:
+Reads one file, directory or archive into a value suitable as `context`:
 
 | Path | Result |
 | --- | --- |
 | `.json` | The decoded value. |
 | `.jsonl`, `.ndjson` | A list of decoded records, one per non-empty line. |
 | `.csv`, `.tsv` | A list of dicts, one per row, keyed by the header. All values are strings. |
-| A directory | A dict of relative path (with `/`) to text, for the text files inside. |
+| A directory or `.zip` | A dict of relative path (with `/`) to text, for the text files inside. |
 | Anything else | The file's text. |
 
-Files are read as UTF-8, with undecodable bytes replaced. For a directory, hidden files and folders and common clutter (`.git`, `node_modules`, `__pycache__`, `.venv`, `venv`, `dist`, `build`, and so on) are skipped, as are binary files and files over 5 MB. A file you name directly is always loaded. A path that does not exist, a file that does not parse, or a directory with no readable text files raises `ConfigError`.
+Text is read as UTF-8, with or without a byte order mark, or as UTF-16 when the file has one. Undecodable bytes are replaced. A `.json` file that holds one document per line is read as a list.
+
+**What a directory loads.** Inside a git repository: the files git knows plus new files it does not ignore, so `.gitignore` decides. Elsewhere: everything except `node_modules`, virtual environments, caches, `dist` and `build`. In both cases, hidden files and folders and binary files are left out. An archive is treated like a directory outside git, except that its `dist` and `build` folders are kept.
+
+**Size limits.** Files over 50 MB in a directory or archive are skipped, with a warning that names them. An archive that unpacks to more than 1 GB is refused. A file you name directly is always loaded.
+
+A path that does not exist, a file that does not parse, or a directory with no readable text files raises `ConfigError`.
 
 ```python
 context = {"orders": rlm.load("orders.csv"), "notes": rlm.load("notes.md")}

@@ -10,7 +10,10 @@ Every agent, root or sub-agent, has its own REPL worker with its own namespace.
 | --- | --- |
 | `context` | The task's data. |
 | `peek(value=None, name=None)` | Print a structural summary of a value. |
-| `grep(pattern, text=None, window=120, limit=50, flags=re.IGNORECASE)` | Regex search with surrounding text. |
+| `grep(pattern, text=None, window=120, limit=50, flags=re.IGNORECASE, where=None)` | Regex search in a string or in nested data. |
+| `outline(value=None, depth=6)` | Print the merged structure of nested data. |
+| `leaves(value=None)` | Every `(path, value)` inside nested data. |
+| `dig(value, path, default=None)` | The value at such a path. |
 | `chunk(text, size=20000, overlap=0, sep=None)` | Split a string or a list into pieces. |
 | `ask(prompt, data=None, *, schema=None)` | One sub-model call. |
 | `ask_map(prompt, items=None, *, schema=None)` | Many sub-model calls in parallel. |
@@ -70,7 +73,40 @@ hits[0].start, hits[0].end, hits[0].match, hits[0].snippet
 
 Returns a list of up to `limit` (default 50) `Hit(start, end, match, snippet)` named tuples. `start` and `end` are character offsets in the searched text. `snippet` is the match plus `window` (default 120) characters on each side. The search is case-insensitive by default; pass `flags=0` or other `re` flags to change that. With `text` omitted it searches `context`.
 
-`grep` needs a string. On a dict or list it raises `TypeError: grep() searches a str; got dict. Pass text=... explicitly.`
+A dict or list is searched too: every string and number inside it, at any depth. `hit.path` is then a tuple of keys and indexes, and `start` and `end` are offsets in the string found there. `hit.line` is the line number in that string.
+
+```python
+hits = grep("timeout", where="*.ts")        # a loaded folder: only TypeScript files
+hits[0].path, hits[0].line                  # ('src/api.ts',), 42
+hits = grep("refund", where=["prompt", "description"])  # nested JSON: only under these keys
+dig(context, hits[0].path)                  # the whole string that matched
+```
+
+`where` is a glob or a list of globs. It is matched against every key on the path, and against the file name when a key looks like a path.
+
+Anything other than a str, dict, list or tuple raises `TypeError`.
+
+## outline, leaves and dig
+
+These are for JSON that is too large or too tangled to read. `outline` folds list items together, so ten thousand records print as one:
+
+```text
+>>> outline({'runs': [{'id': 1, 'log': 'a' * 5000}, {'id': 2, 'log': 'b' * 5000, 'error': 'timed out'}]})
+(top): object (10,011 chars, 100%)
+  runs: list, 2 items (10,011 chars, 100%)
+    [*]: object x2 (10,011 chars, 100%)
+      id: int x2  e.g. 1, 2
+      log: str x2 (10,000 chars, 100%)  e.g. 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa..., 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb...
+      error?: str  e.g. 'timed out'
+```
+
+Percentages are the share of all characters of actual data (keys, brackets and quotes are not counted), which shows where the text is. `error?` is a field that only some items have. A dict with many keys whose values all have one type is shown as `map keyed by data`. `peek` and the data summary in the first message include the same structure for nested data.
+
+`leaves` yields `(path, value)` for every string, number, boolean and null. `dig` follows such a path and returns `default` when it leads nowhere.
+
+```python
+texts = [v for path, v in leaves() if path[-1] == "text" and isinstance(v, str)]
+```
 
 ## chunk
 

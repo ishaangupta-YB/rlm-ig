@@ -4,8 +4,6 @@
 
 A language model reads a fixed amount of text, and answers get worse as the text gets long. A recursive language model does not read the data at all at first. The data is loaded into a Python REPL as the variable `context`. The model sees only a short description of it, writes code to look at it, and sees what the code printed. Code does the exact work (counting, filtering, parsing). Smaller model calls do the reading work on pieces the code selected. When a piece is still too big, the model can start a sub-agent with its own REPL.
 
-The idea comes from research on recursive language models by Zhang, Kraska and Khattab (MIT, 2025). This page describes how rlm-ig does it.
-
 ## A run, step by step
 
 1. **Start.** rlm-ig starts a REPL worker, a Python subprocess, and loads `context` into it. `context` can be a string, a dict, a list, or any picklable object. It also starts a model conversation with a fixed system prompt.
@@ -152,7 +150,7 @@ These limits apply to the whole run, all agents together:
 | `max_tokens` | none | Input plus output tokens. |
 | `timeout` | none | Wall-clock seconds. |
 
-A call is counted when it is reserved, before the request, so parallel agents cannot all slip under the ceiling together. Once any limit is reached:
+A call is counted when it is reserved, before the request, so `max_calls` is exact. Cost and tokens are only known when a reply arrives: the calls in flight at that moment, at most `max_parallel` of them, can take the run past `max_usd` or `max_tokens`. Calls still waiting for a free slot check the limits again and never start. Once any limit is reached:
 
 - New `ask`, `ask_map` and `delegate` calls raise `BudgetExceeded` inside the REPL. The model can catch it, since it is a `SubcallError`.
 - A sub-agent whose own turn hits the limit fails, and its parent sees the exception.
@@ -160,7 +158,7 @@ A call is counted when it is reserved, before the request, so parallel agents ca
 
 A single cell is limited separately by `cell_timeout` (default 120 seconds). Time spent waiting on sub-calls does not count against it. `timeout` is checked between model calls, so one long cell can overshoot it. A hard stop at `timeout * 1.5 + 30` seconds ends the run as `failed`.
 
-If a backend does not report cost, `max_usd` cannot be enforced for it. rlm-ig emits a `note` saying so. `max_calls` and `max_tokens` still apply, and a `[pricing]` entry in the config lets rlm-ig estimate cost. See [Configuration](configuration.md).
+If a backend does not report cost, `max_usd` cannot be enforced for it. rlm-ig emits a `note` saying so. `max_calls` and `max_tokens` still apply, and a `[pricing]` entry in the config lets rlm-ig estimate cost. For a custom OpenAI-compatible endpoint, rlm-ig first looks for the price in the endpoint's own `/models` list. See [Configuration](configuration.md).
 
 ## An annotated transcript
 

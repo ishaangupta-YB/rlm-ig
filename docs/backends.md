@@ -210,11 +210,11 @@ Put these in `[providers.anthropic]`:
 
 ### Refusal fallback
 
-For some models, a request that a safety classifier declines can be retried server-side on a fallback model that Anthropic recommends for that refusal category, inside the same call. rlm-ig turns this on by default for `claude-fable-5-2`, `claude-fable-5-1`, `claude-opus-5-5`, `claude-opus-5` and `claude-sonnet-5-5`. It uses the SDK's beta endpoint with the `server-side-fallback-2026-07-01` beta. Set `refusal_fallback = false` to turn it off, or `true` to ask for it on another model. If the SDK or endpoint does not know the option, rlm-ig switches it off and carries on. When a request is refused with no fallback, the call fails with `the model declined the request (refusal category: ...)`.
+For some models, a request that a safety classifier declines can be retried server-side on a fallback model that Anthropic recommends for that refusal category, inside the same call. rlm-ig turns this on by default for `claude-fable-5-2`, `claude-fable-5-1`, `claude-opus-5-6`, `claude-opus-5-5`, `claude-opus-5`, `claude-sonnet-5-6` and `claude-sonnet-5-5`. It uses the SDK's beta endpoint with the `server-side-fallback-2026-07-01` beta. Set `refusal_fallback = false` to turn it off, or `true` to ask for it on another model. If the SDK or endpoint does not know the option, rlm-ig switches it off and carries on. When a request is refused with no fallback, the call fails with `the model declined the request (refusal category: ...)`.
 
 ### Pricing and cost
 
-Cost is estimated from the token counts (fresh input, cache writes, cache reads, output) and a price table. The built-in table covers these model ids: `claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-haiku-5-5` and `claude-haiku-4-5`. It will age. Anything in your config wins:
+Cost is estimated from the token counts (fresh input, cache writes, cache reads, output) and a price table. The built-in table covers these model ids: `claude-fable-5-2`, `claude-fable-5-1`, `claude-fable-5`, `claude-opus-5-6`, `claude-opus-5-5`, `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-sonnet-5-6`, `claude-sonnet-5-5`, `claude-sonnet-5`, `claude-sonnet-4-6`, `claude-haiku-5-5` and `claude-haiku-4-5`. Ids with a date suffix match too, and the higher `claude-haiku-5-5` rate for prompts above 100,000 tokens is applied. The table will age. Anything in your config wins:
 
 ```toml
 [pricing."claude-haiku-5-5"]
@@ -262,13 +262,14 @@ Put these in `[providers.NAME]`:
 | `api_key_env` | preset | Name of the variable holding the key. |
 | `headers` | `{}` | Extra HTTP headers. |
 | `params` | `{}` | Extra fields merged into every request body: `temperature`, `max_tokens`, `reasoning_effort`, and so on. |
-| `timeout` | `600` | Seconds per request. |
-| `retries` | `4` | Retries on HTTP 408, 409, 425, 429, 500, 502, 503, 504 and 529, and on connection errors, with backoff and honouring `Retry-After`. |
+| `timeout` | `600` | Seconds per request, from connecting to the last byte. |
+| `retries` | `4` | Retries on HTTP 408, 409, 425, 429, 500, 502, 503, 504 and 529, on connection errors, and on replies that arrive cut off or carry an error in a 200 response. Uses backoff and honours `Retry-After` (seconds or a date). |
+| `rate_limit_wait` | `120` | A rate-limited or overloaded endpoint (HTTP 429, 503, 529) is retried for up to this many seconds, beyond `retries`. A used-up quota is not. |
 | `compact_at` | `300000` | Conversation size at which older output is shortened. |
 | `window_chars` | `400000` | Largest `ask` input. |
 | `parallel` | `8` | Default simultaneous requests. |
 
-Requests are not streamed. For OpenRouter, rlm-ig asks for usage accounting so the reported cost is available. For the others, cost is estimated only when the model is in your `[pricing]` table.
+Requests are not streamed. For OpenRouter, rlm-ig asks for usage accounting so the reported cost is available. For the others, cost is estimated when the model is in your `[pricing]` table. For an endpoint you define yourself, rlm-ig also reads the price from the endpoint's `/models` list when `max_usd` is set and the list has one. If a reply carries no token counts, they are estimated from its length so that limits still work.
 
 ### A custom endpoint
 

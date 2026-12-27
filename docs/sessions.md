@@ -36,6 +36,7 @@ Other members:
 | `session.history` | A list of completed tasks, oldest first: `{"task": ..., "status": ..., "answer": ...}`. The answer is text, cut to 2,000 characters, and `None` for a failed task. |
 | `session.variables()` / `await session.avariables()` | `[{"name", "type", "preview"}]` for everything the REPL holds, except `context`. |
 | `session.skipped` | Variables that could not be saved or restored, with the reason. |
+| `session.save_error` | Why the last task could not be saved to `path`, or `None`. |
 | `session.save()` / `await session.asave()` | Write the session to `path` now. |
 
 The blocking methods (`run`, `variables`, `save`, `close`) raise `RlmError` if called from a running event loop. Inside a loop, use the `a`-prefixed coroutines.
@@ -60,7 +61,7 @@ Variables and functions defined so far:
   row (dict): {'customer': 'zed', 'open': False}
 ```
 
-Each answer is shown as its first line, up to 300 characters. Older tasks are summarised as `(N older task(s) not shown)`. The inventory lists up to 60 names with a short preview each. The model is expected to inspect a variable itself if it needs more. If some variables could not be restored from a saved file, a line says `Not carried over from the saved session: ...`.
+Each answer is shown as its first line, up to 300 characters. Older tasks are summarised as `(N older task(s) not shown)`. The inventory lists up to 60 names with a short preview each. The model is expected to inspect a variable itself if it needs more. If some variables could not be restored from a saved file, a line says `Not carried over from the saved session: ...`. If the REPL process has died since the last task, the section starts with that, and says which variables are left.
 
 The `Data` section of the first message describes the current `context`.
 
@@ -77,17 +78,31 @@ with rlm.Session(model="claude-code", path="tickets-session.json") as session:
 
 With a `path`, the REPL's namespace and the task history are written to that file after every task (atomically, through a temporary file and a rename), and restored the next time a session opens the same path. A leading `~` is expanded. Failed tasks are recorded too. The parent folders are created. Call `session.save()` to write it at other times.
 
+If the file cannot be written after a task (a full disk, a missing permission), you still get the answer. `result.note` and `session.save_error` say `the session was not saved: ...`. `session.save()` raises the error instead.
+
+If the REPL process crashes, its replacement starts from the variables in the file, so only what the current task had added is lost. Without a `path`, only `context` comes back. The model is told which of the two happened.
+
+### Two sessions on one file
+
+Use a path for one session at a time. If another session has written the file since this one read it, this one leaves the file alone, and `result.note` says so:
+
+```text
+the session was not saved: /path/tickets-session.json was changed by another session since this one read it, so it was left alone; set session.path to another file to save this session
+```
+
 ### What is saved
 
 | Saved | How |
 | --- | --- |
 | Variables, including `context` | Each is pickled (protocol 4) and stored as a base64 string. |
-| Functions and classes defined in cells | As their source text. They are restored by running the source again. |
+| Functions and classes defined in cells | As their source text, decorators included. They are restored by running the source again. This covers definitions inside `if`, `try` and `with`, and classes made with `namedtuple`, `Enum` and the like. |
+| Imports made in cells | As their source text, and run again before anything else. |
 | Task history | Task text, status, and the answer text. |
 
 ### What is not saved
 
-- **Imports and modules.** A function restored from a saved session that uses `re` or `json` fails with `NameError` until the code imports the module again. Import inside the function, or import again at the start of the next task.
+- **Modules held any other way** than by an import statement, for example `m = importlib.import_module("json")`.
+- **Functions and classes with no source of their own**, such as those made with `exec` or `type(...)`, and objects that refer to them. The reason reads `uses X, whose source is not known`.
 - **Variables that cannot be pickled**, such as locks, open files, sockets and generators. They are listed in `session.skipped` with a reason like `not picklable (TypeError)`, and the model is told.
 - **Variables whose pickle is larger than `max_snapshot_bytes`** (default 50 MB each). The reason is `too large (N bytes)`.
 - **Names that start with an underscore.**
@@ -95,10 +110,12 @@ With a `path`, the REPL's namespace and the task history are written to that fil
 - **Files the code wrote** in its working directory. The directory is temporary and deleted when the session closes, unless you set `sandbox.workdir`.
 - **The model conversation.** Each task starts a new one.
 
+Something that was saved but cannot be restored right now, such as an object from a package that is not installed here, is listed in `session.skipped`. It stays in the file, and is tried again the next time the file is opened, unless a task gives its name a new value.
+
 ### The file
 
 ```text
-{"version": 1, "history": [...], "state": {"vars": {"rows": "<base64>"}, "defs": {"open_count": "def open_count(name): ..."}, "skipped": {"lock": "not picklable (TypeError)"}}}
+{"version": 1, "history": [...], "state": {"vars": {"rows": "<base64>"}, "defs": {"open_count": "def open_count(name): ..."}, "imports": [["import json", "json"]], "skipped": {"lock": "not picklable (TypeError)"}}}
 ```
 
 Because `context` is saved like any variable, the file contains your whole input data. It can be large, and it holds whatever is sensitive in the data.
@@ -122,6 +139,8 @@ async with rlm.Session(model="claude-code") as session:
 ```
 
 For parallel work, use several sessions or plain `rlm.arun` calls.
+
+A task that is cancelled, or stopped with Ctrl-C, leaves the session usable. The cell that was running is interrupted, and the variables stay. It is not added to the history.
 
 ## From the CLI
 

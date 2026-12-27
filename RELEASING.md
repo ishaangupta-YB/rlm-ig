@@ -64,10 +64,24 @@ In the repository: **Settings > Environments > New environment**
 
 ### 4. Protect `main` and release tags
 
-- **Settings > General > Default branch**: `main`.
-- **Settings > Rules > Rulesets**: protect `main` (block force pushes and
-  deletion, require the CI checks to pass), and add a tag ruleset for `v*`
-  that restricts who can create, update or delete release tags.
+The rules are ready to import from [`.github/rulesets`](.github/rulesets).
+**Settings > Rules > Rulesets > New ruleset > Import a ruleset**, once per file:
+
+| File | What it does | Who can bypass it |
+| --- | --- | --- |
+| `main-history.json` | Nobody can force-push to `main` or delete it | Nobody |
+| `main-checks.json` | A change reaches `main` only when CI has passed for it, so it goes through a pull request | Repository admins, who can still push directly |
+| `release-tags.json` | Only admins can create, move or delete a `v*` tag | Repository admins |
+
+Or from a terminal, with admin rights on the repository:
+
+```bash
+for f in .github/rulesets/*.json; do gh api repos/ishaangupta-yb/rlm-ig/rulesets --input "$f"; done
+```
+
+Finish any rewrite of history on `main` before you import `main-history.json`.
+The check names in `main-checks.json` are the job names in `ci.yml`. Rename a
+job and the rule waits forever for the old name, so change both together.
 
 ### 5. Container images on GHCR
 
@@ -99,10 +113,10 @@ Do the same for `rlm-ig-sandbox`. Until the sandbox image is public, `rlm
    one version fails at the upload step; that is expected.
 5. Tag and push:
    ```bash
-   git tag -a v0.1.0 -m "v0.1.0"
+   git tag -a v0.2.0 -m "v0.2.0"
    ```
    ```bash
-   git push origin v0.1.0
+   git push origin v0.2.0
    ```
 6. Approve the `pypi` deployment in the Actions run. The workflow runs the
    full test suite, refuses to continue if the tag does not equal

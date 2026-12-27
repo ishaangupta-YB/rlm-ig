@@ -36,13 +36,12 @@ print(result.answer)
 - [Known limits](#known-limits)
 - [Documentation](#documentation)
 - [Contributing and releases](#contributing-and-releases)
-- [Credits and citation](#credits-and-citation)
 
 ## Why this exists
 
 A model given a 2 MB log either cannot fit it or reads it badly. A model given a REPL that holds the log can do what a person would: check its shape, grep, count, read the three places that matter, and hand the bulk classification work to something cheaper.
 
-This approach is known as a recursive language model (introduced by Zhang, Kraska and Khattab at MIT in [arXiv:2512.24601](https://arxiv.org/abs/2512.24601)). rlm-ig is an engine for it built around a few decisions:
+This approach is known as a recursive language model. rlm-ig is an engine for it built around a few decisions:
 
 - **A real Python process, not a toy interpreter.** The REPL is a native subprocess that starts in about 50 ms, has the whole standard library and whatever packages you have installed, and keeps its state across turns. A runaway cell is interrupted without losing variables; a crashed worker is replaced.
 - **Coding agents as first-class backends.** One long-lived Claude Code process (or one opencode server session) per agent, so each turn sends only the new message and reuses the prompt cache. Their own tools are switched off: every computation happens in the REPL, where you can see it.
@@ -160,7 +159,7 @@ rlm trace            # replay the last run step by step
 
 ## A real run on public data
 
-This uses `OpenSSH_2k.log` from [Loghub](https://github.com/logpai/loghub), a public collection of real system logs (see [Credits](#credits-and-citation)). It is 2,000 lines from a real SSH server under attack.
+This uses a public log file, `OpenSSH_2k.log`. It is 2,000 lines from a real SSH server under attack.
 
 ```bash
 curl -LO https://raw.githubusercontent.com/logpai/loghub/master/OpenSSH/OpenSSH_2k.log
@@ -214,7 +213,7 @@ These are ordinary synchronous functions, so the model writes plain Python with 
 
 ## Backends
 
-Models are named `provider:model`. With nothing configured, rlm-ig uses Claude Code if `claude` is on your PATH, then opencode, then the Anthropic API if a key is set.
+Models are named `provider:model`. With nothing configured, rlm-ig uses Claude Code if `claude` is on your PATH, then opencode, then the Anthropic API if a key is set and the SDK is installed.
 
 | Model string | Backend | Notes |
 | --- | --- | --- |
@@ -300,7 +299,7 @@ rlm "task" [-f PATH ...] [-m MODEL] [-s SUB_MODEL] [--schema FILE|JSON] [--sessi
 rlm doctor [--live] [--sandbox docker[:IMAGE]]      rlm trace [FILE] [--full] [--html OUT]      rlm demo
 ```
 
-- `-f` takes files or directories and can repeat. `.json`, `.jsonl`, `.csv` and `.tsv` are parsed; a directory becomes a dict of path to text. With no `-f`, piped stdin is the data.
+- `-f` takes files or directories and can repeat. `.json`, `.jsonl`, `.csv` and `.tsv` are parsed; a directory or `.zip` becomes a dict of path to text. With no `-f`, piped stdin is the data.
 - The answer goes to stdout and progress to stderr, so `rlm … > answer.txt` and pipelines behave.
 - Exit code 0 for `ok`, 2 for `partial`, 1 for `failed`.
 
@@ -318,7 +317,7 @@ Project defaults live in `rlm.toml` (see [examples/rlm.toml](https://github.com/
 | `timeout` | none | Wall-clock seconds |
 | `cell_timeout` | 120 | Seconds one cell may compute (waiting on sub-calls is not counted) |
 
-A call is reserved against the budget before it is made, so parallel agents cannot overshoot together. Cost is whatever the backend reports. Claude Code reports a figure even under a subscription: that is the API-equivalent price, not a charge to you. Backends that report only tokens get an estimate when the model has an entry in the price table, and are otherwise limited by calls and tokens.
+`max_calls` is exact: a call is reserved before it is made. Cost and tokens are only known once a reply arrives, so the calls in flight at that moment (at most `max_parallel`) can take a run past `max_usd` or `max_tokens`. Queued calls never start once a limit is reached. Cost is whatever the backend reports. Claude Code reports a figure even under a subscription: that is the API-equivalent price, not a charge to you. Backends that report only tokens get an estimate when the model has an entry in the price table, and are otherwise limited by calls and tokens.
 
 ## What to expect
 
@@ -426,16 +425,6 @@ The reference is in [docs/](https://github.com/ishaangupta-yb/rlm-ig/blob/main/d
 ## Contributing and releases
 
 Issues and pull requests are welcome at [github.com/ishaangupta-yb/rlm-ig](https://github.com/ishaangupta-yb/rlm-ig). Run `ruff check .` and `pytest` before opening a pull request; CI runs both on Python 3.11 to 3.13 and on macOS. Releases are published to PyPI from GitHub Actions with Trusted Publishing, so no upload token exists. The process is in [RELEASING.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/RELEASING.md) and changes are listed in [CHANGELOG.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/CHANGELOG.md).
-
-## Credits and citation
-
-The recursive language model idea comes from:
-
-> Alex L. Zhang, Tim Kraska, Omar Khattab. *Recursive Language Models*. arXiv:2512.24601, 2025. https://arxiv.org/abs/2512.24601
-
-rlm-ig is an independent implementation and is not affiliated with the authors. The example logs come from Loghub:
-
-> Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R. Lyu. *Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics*. IEEE ISSRE 2023. https://github.com/logpai/loghub
 
 ## License
 

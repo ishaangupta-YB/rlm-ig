@@ -19,7 +19,6 @@ This guide goes from nothing installed to real answers over real data. Every `rl
 - [15. Save your settings in rlm.toml](#15-save-your-settings-in-rlmtoml)
 - [16. When something goes wrong](#16-when-something-goes-wrong)
 - [17. More data to try](#17-more-data-to-try)
-- [18. Sources](#18-sources)
 
 ## 1. Install
 
@@ -99,7 +98,7 @@ rlm-ig does not include a model. Set up at least one of these.
 > strip_api_key = true
 > ```
 
-If you set nothing, rlm-ig uses Claude Code if `claude` is on your PATH, then opencode, then the Anthropic API if a key is set. An OpenAI-compatible key is never picked automatically, because a model name is needed. Pass `-m openai:<model>` or set `RLM_MODEL`.
+If you set nothing, rlm-ig uses Claude Code if `claude` is on your PATH, then opencode, then the Anthropic API if a key is set and the SDK is installed. An OpenAI-compatible key is never picked automatically, because a model name is needed. Pass `-m openai:<model>` or set `RLM_MODEL`.
 
 ## 3. Check your setup
 
@@ -132,7 +131,7 @@ This drives the real engine with a scripted stand-in for the model over a genera
 
 ## 5. Get the example data
 
-The examples use [Loghub](https://github.com/logpai/loghub), a public collection of real system logs from production systems, published for research ([Zhu et al., ISSRE 2023](#18-sources)). Each log has a 2,000-line sample in the repository, small enough to download in a second and check by hand.
+The examples use public samples of real system logs. Each is 2,000 lines, small enough to download in a second and check by hand.
 
 ```bash
 mkdir rlm-examples && cd rlm-examples
@@ -193,7 +192,7 @@ What to notice:
 
 **Goal:** a machine-readable health summary of several logs at once.
 
-`-f` with a directory loads every file in it, as a dict of file name to text. `--schema` makes the answer follow a JSON Schema; if the model's answer does not fit, it is sent back with the errors.
+`-f` with a directory or a `.zip` loads every text file in it, as a dict of file name to text. `--schema` makes the answer follow a JSON Schema; if the model's answer does not fit, it is sent back with the errors.
 
 Save this as `schema.json`:
 
@@ -366,7 +365,7 @@ How it works and what to know:
 - The container's filesystem is read-only except `/tmp`, which is where the code starts.
 - A cell that runs past `cell_timeout` cannot be interrupted inside a container, so the container is killed and replaced. The model is told that its variables are gone.
 - Only the worker is isolated. The model CLIs, your tools and MCP servers still run on your machine.
-- `--sandbox podman` uses the same flags with Podman. It has not been tested.
+- `--sandbox podman` does the same with Podman. For rootless Podman, see the note on limits in [docs/security.md](docs/security.md).
 
 The real output above came from the sandbox image built from `docker/sandbox.Dockerfile` in this repository, at this version, before it was published. The same works from Python with `sandbox={"preset": "docker"}`, and any other command prefix with `sandbox={"launcher": [...]}`. Details: [docs/security.md](docs/security.md#real-isolation-with-a-launcher).
 
@@ -535,8 +534,9 @@ model = "claude-code:sonnet"
 sub_model = "claude-code:haiku"
 max_usd = 2.00
 
-[sandbox]
 cell_timeout = 120
+
+[sandbox]
 # memory_mb = 4096
 
 [providers.claude-code]
@@ -564,12 +564,6 @@ More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
 These were not run for this guide. They are good next steps because they are far larger than a context window.
 
-- **Full Loghub logs.** The complete datasets (for example `HDFS_v1` with about 11 million lines, or `OpenSSH` with about 650,000) are on Zenodo: [zenodo.org/records/8196385](https://zenodo.org/records/8196385). Download one, then try `rlm "Which hours had the most anomalies, and what were they?" -f OpenSSH.log --max-usd 1`.
+- **The full logs.** The complete versions of the samples above (for example `HDFS_v1` with about 11 million lines, or `OpenSSH` with about 650,000) are on Zenodo: [zenodo.org/records/8196385](https://zenodo.org/records/8196385). Download one, then try `rlm "Which hours had the most anomalies, and what were they?" -f OpenSSH.log --max-usd 1`.
 - **A whole novel.** Project Gutenberg's *War and Peace* is about 3.3 MB of plain text: [gutenberg.org/ebooks/2600](https://www.gutenberg.org/ebooks/2600). Try "List every character who dies, with the book and chapter", which needs reading across the whole book and suits `ask_map` fan-out.
 - **Your own code.** `rlm "List every HTTP endpoint and the auth it requires" -f ./src` loads a source tree as a dict of path to text.
-
-## 18. Sources
-
-- Alex L. Zhang, Tim Kraska, Omar Khattab. *Recursive Language Models*. arXiv:2512.24601, 2025. [arxiv.org/abs/2512.24601](https://arxiv.org/abs/2512.24601). The method rlm-ig implements. rlm-ig is independent and not affiliated with the authors.
-- Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R. Lyu. *Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics*. IEEE ISSRE 2023, pp. 355–366. [github.com/logpai/loghub](https://github.com/logpai/loghub), data on [Zenodo](https://zenodo.org/records/8196385). Source of every log used in this guide. Loghub's datasets are free for research and academic use.
-- Leo Tolstoy, *War and Peace*, Project Gutenberg eBook #2600. [gutenberg.org/ebooks/2600](https://www.gutenberg.org/ebooks/2600).

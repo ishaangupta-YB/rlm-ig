@@ -14,6 +14,12 @@ To use the Anthropic API as a backend, add the extra:
 pip install "rlm-ig[anthropic]"
 ```
 
+If `pip` cannot find `rlm-ig`, the release is not on PyPI yet. Install it from GitHub:
+
+```bash
+pip install "git+https://github.com/ishaangupta-yb/rlm-ig"
+```
+
 From a source checkout:
 
 ```bash
@@ -196,5 +202,6 @@ See [Tracing](tracing.md).
 ## Next
 
 - [Concepts](concepts.md) explains what happens inside a run.
+- [A large codebase](../GUIDE.md#17-use-case-a-large-codebase) shows how to use it on your own repository.
 - [Configuration](configuration.md) covers limits, `rlm.toml` and environment variables.
 - [Tools and MCP](tools-and-mcp.md) shows how to give the model your own functions.

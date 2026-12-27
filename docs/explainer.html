@@ -251,7 +251,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
     <div class="eyebrow">An engine for recursive language models · Python 3.11+ · MIT</div>
     <h1>The model never reads your data. It writes code that does.</h1>
     <p class="lede">rlm-ig puts your data in a live Python process as a variable called <code>context</code>. The model sees a short description of it, writes one code block per turn, sees what the code printed, and repeats until it calls <code>submit(answer)</code>. Code does the exact work. Cheaper model calls read the pieces the code picked out. Pieces that are still too big go to sub-agents with their own Python process.</p>
-    <div class="facts"><span><b>7,751</b> lines of Python in src/</span><span><b>0</b> required dependencies</span><span><b>6</b> backend families</span><span>version <b>0.2.0</b></span></div>
+    <div class="facts"><span><b>9,600+</b> lines of Python in src/</span><span><b>0</b> required dependencies</span><span><b>6</b> backend families</span><span>version <b>0.2.0</b></span></div>
   </div>
 
   <div class="replay">
@@ -388,7 +388,7 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
     <div class="card"><h4><span class="dot d-model"></span>Prompts</h4><div class="path">engine/prompts.py</div><p>Every word the model sees. One fixed system prompt for all agents (so a provider can cache it across the tree), an opening message built per agent, an observation format with a turn footer, and the wrap-up texts <code>LAST_CALL</code> and <code>BUDGET_SPENT</code>.</p></div>
     <div class="card"><h4><span class="dot d-repl"></span>Sandbox and worker</h4><div class="path">sandbox/host.py · sandbox/worker.py</div><p>The host side spawns the worker, ships it its own source over stdin, frames JSON messages, enforces <code>cell_timeout</code> and replaces a dead worker. The worker holds the namespace and the REPL helpers and asks the host for every model or tool call.</p></div>
     <div class="card"><h4><span class="dot d-model"></span>Backends</h4><div class="path">models/*.py</div><p>A <code>Model</code> hands out <code>Chat</code> objects with one method that matters: <code>send(text) → Reply</code>. HTTP backends keep history in-process (<code>StatelessChat</code>); Claude Code and opencode keep it inside the external agent's session and only receive the new message.</p></div>
-    <div class="card"><h4><span class="dot d-budget"></span>Support modules</h4><div class="path">schema.py · text.py · tools/ · trace/ · loaders.py</div><p>A small JSON Schema validator with no dependencies, code extraction and repair, tool wrapping and an MCP client (stdio and HTTP), JSONL trace writer with terminal and HTML viewers, and file loaders (<code>.json</code>, <code>.jsonl</code>, <code>.csv</code>, <code>.tsv</code>, directories).</p></div>
+    <div class="card"><h4><span class="dot d-budget"></span>Support modules</h4><div class="path">schema.py · text.py · tools/ · trace/ · loaders.py</div><p>A small JSON Schema validator with no dependencies, code extraction and repair, tool wrapping and an MCP client (stdio and HTTP), JSONL trace writer with terminal and HTML viewers, and file loaders (<code>.json</code>, <code>.jsonl</code>, <code>.csv</code>, <code>.tsv</code>, directories, <code>.zip</code>).</p></div>
   </div>
 </section>
 
@@ -400,15 +400,15 @@ footer{margin-top:48px; color:var(--faint); font-size:.82rem; max-width:72ch}
   <div class="stack">
     <ol class="prose" style="max-width:none; gap:14px; padding-left:1.4em">
       <li><b>Configuration.</b> <code>Config.load()</code> layers defaults, the user config, the nearest <code>rlm.toml</code>, <code>RLM_*</code> environment variables and your keyword arguments. With no model set, <code>detect()</code> picks Claude Code if <code>claude</code> is on PATH, then opencode, then the Anthropic API if a key and the SDK exist. <span class="path">config.py · models/__init__.py</span></li>
-      <li><b>Engine and Run.</b> The <code>Engine</code> resolves <code>model</code> and <code>sub_model</code> (the same object if equal), connects MCP servers if any, and builds the event sinks. A fresh <code>Run</code> gets a <code>Ledger</code> with your limits and two semaphores sized to <code>max_parallel</code> or the smaller backend default (4 for Claude Code, 8 for APIs). <span class="path">api.py:114 · engine/run.py:24</span></li>
-      <li><b>Worker start.</b> The root <code>Agent</code> asks the run for a sandbox. The host starts <code>python -u -c &lt;bootstrap&gt; &lt;n&gt;</code>, writes the worker's own source (about 32 KB) as the first bytes on stdin, then an <code>init</code> frame with the encoded <code>context</code>, tool signatures and settings. The worker builds its namespace and answers <code>ready</code> with a structural summary. About 50 ms locally. <span class="path">sandbox/host.py:219</span></li>
-      <li><b>The opening message.</b> The model gets one message: <code>## Task</code>, <code>## Data</code> (the summary, never the data), optional <code>## Earlier in this session</code>, <code>## Tools</code>, <code>## Answer format</code>, and <code>## Limits</code>. <span class="path">engine/prompts.py:118</span></li>
-      <li><b>Turn.</b> <code>Run.turn()</code> reserves one call in the ledger, waits for a request slot, sends, records tokens and cost, and emits <code>model.reply</code>. <span class="path">engine/run.py:84</span></li>
-      <li><b>Extract code.</b> The engine takes fenced blocks tagged <code>python</code> (also <code>py</code>, <code>python3</code>, <code>repl</code>, <code>ipython</code>, <code>pycon</code>), joins them, and repairs common damage if the result would not compile. No code means "nothing ran" and the turn is spent. <span class="path">text.py:110</span></li>
-      <li><b>Run the cell.</b> The host sends an <code>exec</code> frame. While the cell runs, the worker may send <code>call</code> frames (ask, delegate, tools); the host serves each one concurrently and answers with a <code>reply</code> frame. The cell ends with a <code>done</code> frame carrying stdout, any traceback, and whether <code>submit</code> was called. <span class="path">sandbox/host.py:280</span></li>
-      <li><b>Observe.</b> Output is cut to 8,000 characters (60% head, 40% tail) and a footer like <code>[turn 2 of 20 · 0.0s]</code> is added. Near the end the footer counts down the remaining turns. <span class="path">engine/prompts.py:169</span></li>
-      <li><b>Submit.</b> <code>submit(value)</code> raises a private exception inside the cell, so nothing after it runs. The value is reduced to JSON, validated against your schema, and either returned or sent back with the validation errors. <span class="path">sandbox/worker.py · engine/agent.py:187</span></li>
-      <li><b>Result.</b> The engine fills a <code>Result</code> with answer, status (<code>ok</code>, <code>partial</code>, <code>failed</code>), usage per model, step and agent counts, seconds, trace path, and <code>parsed</code> (an instance of your dataclass or Pydantic model). Temporary directories are removed. <span class="path">api.py:143</span></li>
+      <li><b>Engine and Run.</b> The <code>Engine</code> resolves <code>model</code> and <code>sub_model</code> (the same object if equal), connects MCP servers if any, and builds the event sinks. A fresh <code>Run</code> gets a <code>Ledger</code> with your limits and two semaphores sized to <code>max_parallel</code> or the smaller backend default (4 for Claude Code, 8 for APIs). <span class="path">api.py · engine/run.py</span></li>
+      <li><b>Worker start.</b> The root <code>Agent</code> asks the run for a sandbox. The host starts <code>python -u -c &lt;bootstrap&gt; &lt;n&gt;</code>, writes the worker's own source (about 57 KB) as the first bytes on stdin, then an <code>init</code> frame with the encoded <code>context</code>, tool signatures and settings. The worker builds its namespace and answers <code>ready</code> with a structural summary. About 50 ms locally. <span class="path">sandbox/host.py</span></li>
+      <li><b>The opening message.</b> The model gets one message: <code>## Task</code>, <code>## Data</code> (the summary, never the data), optional <code>## Earlier in this session</code>, <code>## Tools</code>, <code>## Answer format</code>, and <code>## Limits</code>. <span class="path">engine/prompts.py</span></li>
+      <li><b>Turn.</b> <code>Run.turn()</code> reserves one call in the ledger, waits for a request slot, sends, records tokens and cost, and emits <code>model.reply</code>. <span class="path">engine/run.py</span></li>
+      <li><b>Extract code.</b> The engine takes fenced blocks tagged <code>python</code> (also <code>py</code>, <code>python3</code>, <code>repl</code>, <code>ipython</code>, <code>pycon</code>), joins them, and repairs common damage if the result would not compile. No code means "nothing ran" and the turn is spent. <span class="path">text.py</span></li>
+      <li><b>Run the cell.</b> The host sends an <code>exec</code> frame. While the cell runs, the worker may send <code>call</code> frames (ask, delegate, tools); the host serves each one concurrently and answers with a <code>reply</code> frame. The cell ends with a <code>done</code> frame carrying stdout, any traceback, and whether <code>submit</code> was called. <span class="path">sandbox/host.py</span></li>
+      <li><b>Observe.</b> Output is cut to 8,000 characters (60% head, 40% tail) and a footer like <code>[turn 2 of 20 · 0.0s]</code> is added. Near the end the footer counts down the remaining turns. <span class="path">engine/prompts.py</span></li>
+      <li><b>Submit.</b> <code>submit(value)</code> raises a private exception inside the cell, so nothing after it runs. The value is reduced to JSON, validated against your schema, and either returned or sent back with the validation errors. <span class="path">sandbox/worker.py · engine/agent.py</span></li>
+      <li><b>Result.</b> The engine fills a <code>Result</code> with answer, status (<code>ok</code>, <code>partial</code>, <code>failed</code>), usage per model, step and agent counts, seconds, trace path, and <code>parsed</code> (an instance of your dataclass or Pydantic model). Temporary directories are removed. <span class="path">api.py</span></li>
     </ol>
 
     <div class="grid2">
@@ -491,7 +491,7 @@ context: str, 2,432,029 chars, 40,000 lines
   </figure>
 
   <div class="grid2" style="margin-top:18px">
-    <div class="card"><h4>Bootstrap: nothing installed on the far side</h4><p>The command line is <code>[launcher…] python -u -c BOOTSTRAP &lt;len&gt;</code>. The bootstrap is seven lines that read exactly <code>len</code> bytes from fd 0 with unbuffered <code>os.read</code> and <code>exec</code> them. That is the whole worker. Because the source travels over stdin, the same worker runs unchanged inside <code>docker run -i</code>, a jail, or a remote shell, with nothing mounted. The read is exact on purpose: a buffered reader would swallow the first protocol frames.</p><div class="path">sandbox/host.py:31</div></div>
+    <div class="card"><h4>Bootstrap: nothing installed on the far side</h4><p>The command line is <code>[launcher…] python -u -c BOOTSTRAP &lt;len&gt;</code>. The bootstrap is seven lines that read exactly <code>len</code> bytes from fd 0 with unbuffered <code>os.read</code> and <code>exec</code> them. That is the whole worker. Because the source travels over stdin, the same worker runs unchanged inside <code>docker run -i</code>, a jail, or a remote shell, with nothing mounted. The read is exact on purpose: a buffered reader would swallow the first protocol frames.</p><div class="path">sandbox/host.py</div></div>
     <div class="card"><h4>File descriptors: the protocol cannot be corrupted</h4><p>On start the worker duplicates fds 0 and 1 into private protocol streams, points fd 0 at <code>/dev/null</code>, and points fds 1 and 2 at a pipe that a pump thread copies into the capture buffer. So <code>print</code>, C extensions and child processes all land in the cell output and none of them can write into the protocol. A sync marker flushes the pipe before each <code>done</code>.</p><div class="path">sandbox/worker.py · main(), _pump()</div></div>
     <div class="card"><h4>The trust rule</h4><p>Host to worker may carry pickles (a non-JSON <code>context</code>, a non-JSON tool result), because the host is the trusted side. Worker to host is always JSON: values pass through <code>jsonable()</code>, which unwraps dataclasses, Pydantic models, numpy arrays and dates and degrades anything else to <code>repr</code>. The host never unpickles or evals what a worker sends.</p><div class="path">sandbox/host.py:encode · worker.py:jsonable</div></div>
     <div class="card"><h4>Output capture</h4><p>The worker keeps the first and last 200,000 characters of a cell's output (<code>capture_limit</code>) and drops the middle with a marker. The host then clips to <code>output_limit</code> (8,000) before the model sees it. The last expression of a cell is echoed with a compact <code>repr</code>, as in a notebook: 30 list items, 600-char strings.</p><div class="path">worker.py:Capture · text.py:clip_middle</div></div>
@@ -507,7 +507,8 @@ context: str, 2,432,029 chars, 40,000 lines
     <tbody>
       <tr><td><code>context</code></td><td>worker</td><td>Your data: str, dict, list or any picklable object. A directory passed with <code>-f</code> becomes a dict of path to text.</td><td>no</td></tr>
       <tr><td><code>peek(x)</code></td><td>worker</td><td>Prints the structural summary of any value (<code>context</code> by default).</td><td>no</td></tr>
-      <tr><td><code>grep(pattern, text=context)</code></td><td>worker</td><td>Case-insensitive regex search. Up to 50 <code>Hit(start, end, match, snippet)</code> with 120 chars of surrounding text.</td><td>no</td></tr>
+      <tr><td><code>grep(pattern, text=context, where=None)</code></td><td>worker</td><td>Case-insensitive regex search in a string, or in every string of a dict or list. <code>where="*.ts"</code> limits it to matching files or keys. Up to 50 <code>Hit(start, end, match, snippet)</code> with 120 chars of surrounding text.</td><td>no</td></tr>
+      <tr><td><code>outline(x)</code>, <code>leaves(x)</code>, <code>dig(x, path)</code></td><td>worker</td><td>For nested JSON: the merged structure on one page, every value with its path, and the value at a path.</td><td>no</td></tr>
       <tr><td><code>chunk(text_or_list, size=20000, overlap=0)</code></td><td>worker</td><td>Splits text on a blank line, newline or space found in the last quarter of each window. Groups list items into sub-lists under <code>size</code>.</td><td>no</td></tr>
       <tr><td><code>ask(prompt, data=None, schema=None)</code></td><td>host → sub-model</td><td>One completion. Returns text, or parsed JSON validated against <code>schema</code> with one repair retry.</td><td>1 (2 with a repair)</td></tr>
       <tr><td><code>ask_map(prompt, items, schema=None)</code></td><td>host → sub-model</td><td>Same prompt over many items in parallel, batched automatically. Failed items come back as falsy <code>Failed(...)</code>.</td><td>about items ÷ 16 for small items</td></tr>
@@ -556,7 +557,7 @@ context: str, 2,432,029 chars, 40,000 lines
           <div class="legend"><span><i class="dot d-host"></i>shared call</span><span><i class="dot d-model"></i>item big enough to get its own call</span></div>
         </div>
       </div>
-      <figcaption>This runs the same grouping rule as <code>Agent._batches()</code> (engine/agent.py:279) with uniform item sizes and the default 400,000-char <code>ask_limit</code>. It counts calls only; repairs and fallbacks would add more.</figcaption>
+      <figcaption>This runs the same grouping rule as <code>Agent._batches()</code> (engine/agent.py) with uniform item sizes and the default 400,000-char <code>ask_limit</code>. It counts calls only; repairs and fallbacks would add more.</figcaption>
     </figure>
   </div>
 
@@ -660,7 +661,7 @@ context: str, 2,432,029 chars, 40,000 lines
   <div class="tbl"><table>
     <thead><tr><th>What goes wrong</th><th>What the engine does</th><th>Where</th></tr></thead>
     <tbody>
-      <tr><td>Reply has no code block</td><td>Tells the model nothing ran and spends the turn. After two prose replies in a row (or on the final turn) the prose is accepted as the answer, unless a schema was given.</td><td><span class="path">agent.py:_loop · prompts.no_code</span></td></tr>
+      <tr><td>Reply has no code block</td><td>Tells the model nothing ran and spends the turn. After two prose replies in a row, three if it has not run any code yet (or on the final turn) the prose is accepted as the answer, unless a schema was given.</td><td><span class="path">agent.py:_loop · prompts.no_code</span></td></tr>
       <tr><td>Code wrapped in tool-call markup (<code>&lt;invoke…&gt;</code>, <code>&lt;/parameter&gt;</code>) or an unclosed fence</td><td>Strips markup-only lines, ends an unclosed block at the next fence, drops a short prose paragraph, or salvages code above a lone fence. Used only if the result compiles; recorded as a <code>note</code>.</td><td><span class="path">text.py:_repair, _salvage</span></td></tr>
       <tr><td>Cell raises</td><td>Traceback (cell frames only, last 8) goes back to the model. Variables are intact.</td><td><span class="path">worker.py:_format_error</span></td></tr>
       <tr><td>Cell runs forever</td><td>After <code>cell_timeout</code> of compute: SIGINT, so the cell raises and variables survive. 5 s later, or immediately under a launcher where SIGINT cannot be delivered: kill and restart; <code>context</code> is reloaded, other variables are lost, and the model is told.</td><td><span class="path">host.py:run, _crashed</span></td></tr>
@@ -843,7 +844,7 @@ Variables and functions defined so far:
       <tr><td>Finance and expense audit</td><td>One sub-agent per department document, typed answer per department</td><td>Measured: 6 documents, 519 KB, exact, 16 calls, $0.0065</td></tr>
       <tr><td>Data QA on exports</td><td>A session parses the CSV once, follow-up questions reuse <code>rows</code></td><td>Measured: three chained questions on 5,000 rows, consistent, 7 calls</td></tr>
       <tr><td>Call and meeting transcript mining</td><td><code>ask_map</code> per transcript with a schema (objections, commitments), code to roll up</td><td>Fits the design; not measured in the repo</td></tr>
-      <tr><td>Config and codebase audits</td><td>Directory as dict, regex across files, <code>ask</code> on the few files that match</td><td>Fits the design; not measured in the repo</td></tr>
+      <tr><td>Config and codebase audits</td><td>Directory as dict, regex across files, <code>ask</code> on the few files that match</td><td>Measured on 1.4 million lines of Go: exact counts, and a call chain that matches the source (README)</td></tr>
     </tbody></table></div>
 
   <div class="grid2" style="margin-top:20px">
@@ -898,17 +899,17 @@ Variables and functions defined so far:
   var STEPS = [
     {t:"Start: engine, run, worker", calls:0, host:"starting worker", vars:"vars: none yet", child:"not started",
      x:"Engine resolves the model, Run creates the ledger and the slot pools, and the root Agent starts its REPL worker. The worker receives its own source over stdin, then an init frame with the 2.4 MB context. It replies with a structural summary, not the data.",
-     p:"api.py:114 · engine/run.py:24 · sandbox/host.py:219",
+     p:"api.py · engine/run.py · sandbox/host.py",
      hops:[["repl",1,"init: source + context"],["repl",-1,"ready + summary"]],
      term:[["h","rlm  scripted:demo  · context: str, 2,432,029 chars"]]},
     {t:"Turn 1: the model looks first", calls:1, host:"waiting on model",
      x:"The opening message holds the task, the summary and the limits. The model answers with one sentence and one python block: peek() and the first 300 characters. The ledger reserves the call before the request goes out.",
-     p:"engine/prompts.py:118 · engine/run.py:84",
+     p:"engine/prompts.py · engine/run.py",
      hops:[["ledger",1,"reserve 1 call"],["model",1,"task + summary"],["model",-1,"note + ```python"]],
      term:[["r","root   ▸ turn 1  0.1s  First a look at the size and shape of the data."],["c","root     │ peek()"],["c","root     │ print(context[:300])"]]},
     {t:"The cell runs in the worker", calls:1, host:"running cell",
      x:"The host sends an exec frame. The worker runs the code in its persistent namespace and captures stdout. 1,283 characters come back and are sent to the model with a footer: [turn 1 of 20 · 0.0s].",
-     p:"sandbox/host.py:280 · sandbox/worker.py:run_cell",
+     p:"sandbox/host.py · sandbox/worker.py:run_cell",
      hops:[["repl",1,"exec"],["repl",-1,"done: 1,283 chars"]],
      term:[["o","root     └ ran 0.00s, 1,283 chars of output"],["o","root     │ context: str, 2,432,029 chars, 40,000 lines"]]},
     {t:"Turn 2: code does the exact work", calls:2, host:"running cell", vars:"vars: failed, per_service",
@@ -933,7 +934,7 @@ Variables and functions defined so far:
      term:[["a","root     ⇉ delegate  Double-check: which failure reason is most common…"],["p","  1      ◆ sub-agent Double-check: which failure reason… (21,735 chars)"],["p","  1      ▸ turn 1  0.1s  I only need to count the reason fields in my slice."],["p","  1      ✔ gateway_timeout"],["a","root     ⇇ delegate done in 0.2s"],["o","root     │ gateway_timeout gateway_timeout"]]},
     {t:"Turn 5: submit builds the answer from variables", calls:8, host:"done", child:"finished",
      x:"Both checks agree. The model submits a dict built from the variables it already holds, not a retyped copy. The value is validated, the run ends ok, and the trace is written. 8 calls: 5 root turns, 2 ask_map items, 1 sub-agent turn.",
-     p:"engine/agent.py:187 · api.py:164",
+     p:"engine/agent.py · api.py",
      hops:[["ledger",1,"reserve"],["model",1,"observation"],["model",-1,"submit(...)"],["repl",1,"exec"],["repl",-1,"done: submitted"]],
      term:[["r","root   ▸ turn 5  0.2s  Both agree, so I can answer."],["g","root     ✔ submitted"],["g","✔ ok  1.3s · 8 calls · 21k in / 453 out · $0.0000"],["o","{\"service\": \"billing\", \"failures\": 492, \"top_reason\": \"gateway_timeout\", \"top_reason_count\": 334}"]]}
   ];

@@ -1,6 +1,6 @@
 # rlm-ig step-by-step guide
 
-This guide goes from nothing installed to real answers over real data. Every `rlm` command and Python snippet in it was run, except the `pipx` and `uv` installs and the suggestions in [section 17](#17-more-data-to-try). The `docker run` commands in [section 10](#10-run-everything-in-docker) were run against local stand-in API servers rather than live services, as that section explains. Every output block marked **real output** was copied from an actual run with Claude Code 2.1.325 and Claude Haiku on Linux in November 2026. Your wording will differ because models are not deterministic. Counts that code can verify should not differ.
+This guide goes from nothing installed to real answers over real data. Every `rlm` command and Python snippet in it was run, except the installs from PyPI and the suggestions in [section 18](#18-more-data-to-try). The `docker run` commands in [section 10](#10-run-everything-in-docker) were run against local stand-in API servers rather than live services, as that section explains. Every output block marked **real output** was copied from an actual run with Claude Code 2.1.325 and Claude Haiku on Linux in November 2026. Your wording will differ because models are not deterministic. Counts that code can verify should not differ.
 
 - [1. Install](#1-install)
 - [2. Connect a model backend](#2-connect-a-model-backend)
@@ -18,7 +18,8 @@ This guide goes from nothing installed to real answers over real data. Every `rl
 - [14. See exactly what happened](#14-see-exactly-what-happened)
 - [15. Save your settings in rlm.toml](#15-save-your-settings-in-rlmtoml)
 - [16. When something goes wrong](#16-when-something-goes-wrong)
-- [17. More data to try](#17-more-data-to-try)
+- [17. Use case: a large codebase](#17-use-case-a-large-codebase)
+- [18. More data to try](#18-more-data-to-try)
 
 ## 1. Install
 
@@ -46,7 +47,17 @@ pip install rlm-ig
 
 Add the Anthropic API backend if you want it: `pip install "rlm-ig[anthropic]"`.
 
-**C. From a clone.** Do this to read or change the code, or to run the tests.
+**C. From GitHub, without PyPI.** Use this for the newest code, or if `pip` says it cannot find `rlm-ig` because the release is not on PyPI yet.
+
+```bash
+uv tool install "git+https://github.com/ishaangupta-yb/rlm-ig"
+```
+
+```bash
+pip install "git+https://github.com/ishaangupta-yb/rlm-ig"
+```
+
+**D. From a clone.** Do this to read or change the code, or to run the tests.
 
 ```bash
 git clone https://github.com/ishaangupta-yb/rlm-ig.git
@@ -71,11 +82,13 @@ rlm --version
 rlm-ig 0.2.0
 ```
 
-**D. With Docker.** Nothing to install but Docker. The image runs `rlm` itself:
+**E. With Docker.** Nothing to install but Docker. The image runs `rlm` itself:
 
 ```bash
 docker run --rm ghcr.io/ishaangupta-yb/rlm-ig --version
 ```
+
+Until a release has been published, add `:edge` to the image name here and in [section 10](#10-run-everything-in-docker): `ghcr.io/ishaangupta-yb/rlm-ig:edge`.
 
 Docker is used in two separate ways, and it helps to keep them apart. Running `rlm` in a container saves you installing Python ([section 10](#10-run-everything-in-docker)). Running only the model's code in a container, while `rlm` runs on your machine, is the safety measure ([section 9](#9-run-model-code-in-a-docker-container)).
 
@@ -151,7 +164,7 @@ curl -L -o logs/Linux_2k.log https://raw.githubusercontent.com/logpai/loghub/mas
 | `logs/Apache_2k.log` | Apache web server error log | 171 KB |
 | `logs/Linux_2k.log` | Linux syslog | 216 KB |
 
-These samples fit in a large context window. They are used here because the answers can be checked with `grep`. rlm-ig does the same thing on files hundreds of times larger, because the model never reads the whole file; see [section 17](#17-more-data-to-try).
+These samples fit in a large context window. They are used here because the answers can be checked with `grep`. rlm-ig does the same thing on files hundreds of times larger, because the model never reads the whole file; see [section 18](#18-more-data-to-try).
 
 ## 6. Use case: rank attackers in an SSH log (CLI)
 
@@ -365,6 +378,7 @@ How it works and what to know:
 - The container's filesystem is read-only except `/tmp`, which is where the code starts.
 - A cell that runs past `cell_timeout` cannot be interrupted inside a container, so the container is killed and replaced. The model is told that its variables are gone.
 - Only the worker is isolated. The model CLIs, your tools and MCP servers still run on your machine.
+- If the image for your version is not published yet, use the one built from `main`: `--sandbox docker:ghcr.io/ishaangupta-yb/rlm-ig-sandbox:edge`.
 - `--sandbox podman` does the same with Podman. For rootless Podman, see the note on limits in [docs/security.md](docs/security.md).
 
 The real output above came from the sandbox image built from `docker/sandbox.Dockerfile` in this repository, at this version, before it was published. The same works from Python with `sandbox={"preset": "docker"}`, and any other command prefix with `sandbox={"launcher": [...]}`. Details: [docs/security.md](docs/security.md#real-isolation-with-a-launcher).
@@ -560,10 +574,70 @@ Later sources win: built-in defaults, then `~/.config/rlm-ig/config.toml`, then 
 
 More in [docs/troubleshooting.md](docs/troubleshooting.md).
 
-## 17. More data to try
+## 17. Use case: a large codebase
+
+This works on any language, because a folder is loaded as plain text: a dict of path to file content. The commands below were run on the source of Kubernetes 1.31 (7,909 text files, 1.4 million lines of Go) with Claude Code 2.1.358 in December 2026.
+
+**1. Start in the root of the repository, with a question that code can check.** You then know whether to trust the setup before you ask something harder.
+
+```bash
+cd path/to/your/repo
+```
+
+```bash
+rlm "Which 5 directories directly under pkg/ hold the most lines of Go code, not counting files ending in _test.go and files starting with zz_generated? Count every file at any depth below each directory. Give directory and line count." -f . -m claude-code:sonnet -s claude-code:haiku --max-usd 1
+```
+
+`-m` is the model that writes the code and decides what to look at. `-s` is the cheaper one that reads many pieces in parallel. This took 7 seconds and $0.03, and all five counts matched `wc -l`.
+
+**2. Ask what you want to know, on the smallest folder that holds the answer.**
+
+```bash
+rlm "How does the default scheduler plugin for preemption pick the node to preempt pods on? Trace the call chain from PostFilter to the final choice, with file paths and function names, and list the tie-break rules in order." -f pkg/scheduler -m claude-code:sonnet -s claude-code:haiku --max-usd 1
+```
+
+34 seconds, $0.18. The rules it listed match the source, in order. Name a starting point (a function, a route, an error message) and ask for file paths, so that you can check the answer.
+
+**3. Sweep many files with one question each.** This is where it does what a single prompt cannot.
+
+```bash
+rlm "For every admission plugin under plugin/pkg/admission, give its registered name, the file, and one sentence on what it enforces, based on reading its code. Cover all of them." -f plugin/pkg/admission -m claude-code:sonnet -s claude-code:haiku --max-usd 1
+```
+
+50 seconds, $0.17 (run with a `--schema` for a list of objects). It found all 29 plugins registered there. It also added a 30th entry from a folder that has only a test file, and said so in the entry. Compare the length of such a list with a `grep` count.
+
+**What is loaded.** In a git repository, the files git tracks plus new ones that are not ignored. Left out: whatever `.gitignore` covers, `node_modules` and similar folders, binary files, files over 50 MB, and hidden files and folders. So `.env` and `.github` are not loaded. To load a hidden folder, name it: `-f .github`. Give several folders with several `-f`.
+
+**Memory and time.** Everything is loaded into memory. These 80 million characters loaded in half a second and took about 1 GB at the peak, for `rlm` and its Python worker together. If that is too much, point `-f` at a folder.
+
+**Follow-up questions.** `--session NAME` keeps the variables the model built. Say what the variable should be called, and use that name in the follow-up:
+
+```bash
+rlm "Store in a variable called test_counts a dict from each directory under pkg/ to its number of _test.go files. How many directories have at least one?" -f . --session whole -m claude-code:haiku
+```
+
+```bash
+rlm "Take the directory with the highest count in the variable test_counts. Use context to count the lines in the _test.go files directly in it." -f . --session whole -m claude-code:haiku
+```
+
+Give `-f` again if the code is over 50 MB, because a single variable that large is not saved. Without `-f`, `test_counts` is still there but `context` is not. For a smaller folder the second `-f` is not needed. Sessions are saved in `.rlm/`, code included, so add `.rlm/` to your `.gitignore`.
+
+**Let your coding agent call it.** Put this in the `CLAUDE.md` or `AGENTS.md` of your repository:
+
+```markdown
+## Large folders
+For questions that span many files, do not read the files one by one. Run
+`rlm "<question>" -f <folder> -m claude-code:haiku --max-usd 1 -q` and use its answer. Give it one complete question; it knows nothing about this conversation.
+```
+
+**Where it does not help.** It only reads: it does not edit code, run your tests or search the web. For a question about a file or two, asking your coding agent directly is cheaper. Broad questions such as "explain the architecture" give uneven answers; split them by folder or by flow. Finding every bug of some kind is not guaranteed either: treat the list as leads.
+
+**Where your code goes.** The files stay on your machine, but every slice the model prints or passes to `ask` is sent to the model provider you chose. The traces that `rlm trace` shows hold those slices too; `--no-trace` turns them off.
+
+## 18. More data to try
 
 These were not run for this guide. They are good next steps because they are far larger than a context window.
 
 - **The full logs.** The complete versions of the samples above (for example `HDFS_v1` with about 11 million lines, or `OpenSSH` with about 650,000) are on Zenodo: [zenodo.org/records/8196385](https://zenodo.org/records/8196385). Download one, then try `rlm "Which hours had the most anomalies, and what were they?" -f OpenSSH.log --max-usd 1`.
 - **A whole novel.** Project Gutenberg's *War and Peace* is about 3.3 MB of plain text: [gutenberg.org/ebooks/2600](https://www.gutenberg.org/ebooks/2600). Try "List every character who dies, with the book and chapter", which needs reading across the whole book and suits `ask_map` fan-out.
-- **Your own code.** `rlm "List every HTTP endpoint and the auth it requires" -f ./src` loads a source tree as a dict of path to text.
+- **Your own code.** `rlm "List every HTTP endpoint and the auth it requires" -f ./src`. See [section 17](#17-use-case-a-large-codebase).

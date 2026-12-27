@@ -148,7 +148,7 @@ If the container cannot start, the error shows Docker's own message plus a hint 
 | python-dateutil | 2.9.0.post0 |
 | regex | 2026.9.29 |
 
-It contains no rlm-ig: the worker's source arrives over stdin. It adds no shell tools or compilers to what the base image has, and runs as uid 65534. It is published from version 0.2.0 on; see [RELEASING.md](../RELEASING.md).
+It contains no rlm-ig: the worker's source arrives over stdin. It adds no shell tools or compilers to what the base image has, and runs as uid 65534. It is published from version 0.2.0 on, and as `edge` from `main`; see [RELEASING.md](../RELEASING.md).
 
 **What is tested.** `tests/test_docker.py` runs the preset against a real Docker daemon, in CI on every push and pull request: a run completes and `ask_map` works through the pipe; a connection to `1.1.1.1:53` fails inside the worker; `/tmp` and the working directory are writable and `/` is not; the worker runs as uid 65534 in `/tmp`; a cell past `cell_timeout` gets its container killed and replaced, with no container left behind; closing a sandbox removes its container; and the libraries above import in the sandbox image. These tests use `python:3.12-slim` and an image built from `docker/sandbox.Dockerfile`. A real run through `--sandbox docker` with Claude Code and Claude Haiku is in the [guide](../GUIDE.md#9-run-model-code-in-a-docker-container).
 

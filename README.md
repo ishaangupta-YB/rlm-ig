@@ -63,6 +63,14 @@ pip install "rlm-ig[anthropic]"    # adds the Anthropic API backend (official SD
 pipx install rlm-ig                # or: uv tool install rlm-ig
 ```
 
+**From GitHub**, for the newest code, or when `pip` says it cannot find `rlm-ig` because the release is not on PyPI yet:
+
+```bash
+pip install "git+https://github.com/ishaangupta-yb/rlm-ig"
+uv tool install "git+https://github.com/ishaangupta-yb/rlm-ig"                       # the rlm command on its own
+pip install "rlm-ig[anthropic] @ git+https://github.com/ishaangupta-yb/rlm-ig"       # with the Anthropic API backend
+```
+
 **From a clone**, to read the code, run the tests or change something:
 
 ```bash
@@ -97,6 +105,8 @@ docker run --rm --add-host=host.docker.internal:host-gateway -e OLLAMA_HOST=http
 docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e ANTHROPIC_API_KEY -v "$PWD:/work" \
   ghcr.io/ishaangupta-yb/rlm-ig "..." -f data.log -o answer.txt
 ```
+
+These names mean the latest release. Until a release has been published, or to try what is on `main`, add the tag `:edge` (or `:edge-claude` in place of `:claude`).
 
 The default image (about 56 MB compressed) has the Anthropic SDK; the `:claude` variant adds the Claude Code CLI. Both run as an unprivileged user. **Inside this container the model's code can use the same network as `rlm`**, because `rlm` needs it to reach the model; the container only limits which of your files it can see. To keep the model's code off the network, run `rlm` on your machine with `--sandbox docker` instead (see [Security](#security)). Never mount `/var/run/docker.sock` into the container. Details, and how each line was checked: [guide section 10](https://github.com/ishaangupta-yb/rlm-ig/blob/main/GUIDE.md#10-run-everything-in-docker).
 
@@ -192,7 +202,17 @@ rlm "Which workflows send email outside our domain without an approval step?" -f
 
 The language does not matter, because the model searches text with `grep` and its own code. For JSON, `outline` shows the merged structure of thousands of records on one page, so the model can go straight to the fields it needs instead of reading brackets and quotes.
 
-What was tried, with DeepSeek Flash:
+A large repository is not a problem in itself. On the source of Kubernetes 1.31 (7,909 text files, 1.4 million lines of Go, 80 million characters), loading took half a second, and with Claude Sonnet as the root and Haiku as the sub-model:
+
+| Question | Result | Time | Cost |
+| --- | --- | --- | --- |
+| The 5 folders under `pkg/` with the most Go code | all 5 counts exact | 7 s | $0.03 |
+| How the scheduler picks a node for preemption, with call chain and tie-break rules | the five rules and the fallback match the source, in order | 34 s | $0.18 |
+| Every admission plugin, with its file and what it enforces | all 29 plugins registered there found, plus one extra entry for a plugin that has only a test file there (the answer says so) | 50 s | $0.17 |
+
+The guide has the [step-by-step version](https://github.com/ishaangupta-yb/rlm-ig/blob/main/GUIDE.md#17-use-case-a-large-codebase): what is loaded, how to ask, follow-up questions and cost.
+
+What else was tried, with DeepSeek Flash:
 
 - One question each on four public repositories: a JavaScript web framework, a Next.js shop, a TypeScript library and a Rust command-line tool. All four answers matched a separate check of the source, for $0.001 to $0.018 each.
 - 120 generated workflow exports, 9 million characters of minified, nested JSON that is mostly filler. Five runs of a two-part question were all exactly right, with 17,000 to 94,000 input tokens per run. The raw text would be roughly 2 million.
@@ -220,7 +240,8 @@ Each turn the model replies with a short note and one Python block. The block ru
 | In the REPL | What it does |
 | --- | --- |
 | `context` | Your data: a string of any size, or a dict, list, or any picklable object |
-| `peek(x)`, `grep(pattern)`, `chunk(text, size)` | Look at structure, search with context, split on natural boundaries |
+| `peek(x)`, `grep(pattern, where="*.ts")`, `chunk(text, size)` | Look at structure, search text or whole folders, split on natural boundaries |
+| `outline(x)`, `leaves(x)`, `dig(x, path)` | See the merged structure of nested JSON, list every value with its path, follow a path |
 | `ask(prompt, data, schema=None)` | One sub-model completion. Returns text, or parsed JSON with a schema |
 | `ask_map(prompt, items, schema=None)` | The same prompt over many items, in parallel, batched automatically |
 | `delegate(task, data, schema=None)` | A sub-agent with its own REPL where `data` is its `context` |
@@ -395,7 +416,7 @@ For real isolation, run the worker in a container with one flag:
 rlm "..." -f data.log --sandbox docker
 ```
 
-That starts each worker as `docker run --rm -i --network none --read-only --tmpfs /tmp -w /tmp --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 256 --user 65534:65534 ghcr.io/ishaangupta-yb/rlm-ig-sandbox:<version>`. The image holds Python 3.12 with numpy, pandas, python-dateutil and regex; `--sandbox docker:IMAGE` picks another. The same is `preset = "docker"` under `[sandbox]` in `rlm.toml`, or `RLM_SANDBOX=docker`. For any other wrapper (a jail, a remote shell), set `sandbox.launcher` to a command prefix. The worker's source is shipped over stdin, so nothing needs to be mounted or installed in the image. The preset is covered by tests that run against a real Docker daemon in CI: no network, read-only root with a writable `/tmp`, and a runaway cell whose container is killed and replaced with none left behind.
+That starts each worker as `docker run --rm -i --network none --read-only --tmpfs /tmp -w /tmp --cap-drop ALL --security-opt no-new-privileges --memory 1g --pids-limit 256 --user 65534:65534 ghcr.io/ishaangupta-yb/rlm-ig-sandbox:<version>`. The image holds Python 3.12 with numpy, pandas, python-dateutil and regex; `--sandbox docker:IMAGE` picks another, such as `docker:ghcr.io/ishaangupta-yb/rlm-ig-sandbox:edge` when the image for your version is not published yet. The same is `preset = "docker"` under `[sandbox]` in `rlm.toml`, or `RLM_SANDBOX=docker`. For any other wrapper (a jail, a remote shell), set `sandbox.launcher` to a command prefix. The worker's source is shipped over stdin, so nothing needs to be mounted or installed in the image. The preset is covered by tests that run against a real Docker daemon in CI: no network, read-only root with a writable `/tmp`, and a runaway cell whose container is killed and replaced with none left behind.
 
 The model's code then cannot reach the network or your files, while `ask`, `delegate` and your tools still work, because they run on the host. See [docs/security.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/docs/security.md), including the note on prompt injection from the data you load.
 
@@ -431,7 +452,8 @@ Stated plainly, so you know what has and has not been proven:
 - Models that prefer native tool calls (DeepSeek does this now and then) sometimes write one out instead of code. rlm-ig notices, explains and asks again, which costs a turn.
 - In the app image, the model's code shares the container's network with `rlm`. Use `--sandbox docker` on the host when it must have no network.
 - A sub-agent cannot see its parent's variables. Everything it needs has to be passed in the call.
-- Sessions save picklable variables and REPL-defined functions. Open files, locks, generators and the like are skipped and reported.
+- Sessions save picklable variables and REPL-defined functions. Open files, locks, generators and the like are skipped and reported. So is any single variable over 50 MB, which includes the data of a very large codebase: pass `-f` again with the follow-up question.
+- Hidden files and folders inside a folder you load are left out, `.github` and `.env` among them. Name a hidden folder itself to load it: `-f .github`.
 
 ## Documentation
 
@@ -443,7 +465,7 @@ The reference is in [docs/](https://github.com/ishaangupta-yb/rlm-ig/blob/main/d
 
 ## Contributing and releases
 
-Issues and pull requests are welcome at [github.com/ishaangupta-yb/rlm-ig](https://github.com/ishaangupta-yb/rlm-ig). Run `ruff check .` and `pytest` before opening a pull request; CI runs both on Python 3.11 to 3.13 and on macOS. Releases are published to PyPI from GitHub Actions with Trusted Publishing, so no upload token exists. The process is in [RELEASING.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/RELEASING.md) and changes are listed in [CHANGELOG.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/CHANGELOG.md).
+Issues and pull requests are welcome at [github.com/ishaangupta-yb/rlm-ig](https://github.com/ishaangupta-yb/rlm-ig). Run `ruff check .` and `pytest` before opening a pull request; CI runs both, with the tests on Python 3.11 to 3.15 and on arm64, macOS and Windows. Releases are published to PyPI from GitHub Actions with Trusted Publishing, so no upload token exists. The process is in [RELEASING.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/RELEASING.md) and changes are listed in [CHANGELOG.md](https://github.com/ishaangupta-yb/rlm-ig/blob/main/CHANGELOG.md).
 
 ## License
 

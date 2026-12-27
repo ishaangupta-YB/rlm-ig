@@ -11,6 +11,10 @@ rlm doctor --live      # also sends one tiny request to the default model
 
 ## Setup and backends
 
+### `No matching distribution found for rlm-ig`
+
+The release is not on PyPI yet, or your Python is older than 3.11. Check `python3 --version`, or install from GitHub: `pip install "git+https://github.com/ishaangupta-yb/rlm-ig"`.
+
 ### `No model is configured and none could be detected.`
 
 No `model` is set, and rlm-ig found no `claude` or `opencode` on `PATH` and no `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. The message lists the options. Pick one:
@@ -73,7 +77,7 @@ The backend refused. For the Anthropic API, refusal fallback is on by default fo
 
 ### Rate limits and server errors
 
-OpenAI-compatible endpoints retry on 408, 409, 425, 429, 5xx and 529 with backoff, up to `retries` (default 4). The Anthropic SDK retries on its own, also `retries` (default 4). After that you get `rate limited after retries` or `HTTP N`. Lower `max_parallel` (or `--parallel`) so fewer requests are in flight, or use a cheaper `sub_model`.
+OpenAI-compatible endpoints retry on 408, 409, 425, 429, 5xx and 529 with backoff, up to `retries` (default 4). A rate-limited or overloaded endpoint (429, 503, 529) is retried for longer, up to `rate_limit_wait` (default 120 seconds), unless the message says that a quota is used up. The Anthropic SDK retries on its own, also `retries` (default 4). After that the call fails with a message that names the HTTP status or says `rate limited after retries`. Lower `max_parallel` (or `--parallel`) so fewer requests are in flight, or use a cheaper `sub_model`.
 
 ## Results and limits
 
@@ -123,7 +127,7 @@ The run was killed or interrupted before it finished, or it is still going. The 
 
 The model replied without a fenced ```` ```python ```` block. It is told so and the turn is spent. In the trace, `rlm trace` shows `(no code block in this reply)` for that turn. Causes and fixes:
 
-- The model answered in prose. After two prose replies in a row, rlm-ig accepts the latest as the answer and records the note `accepted a prose reply as the answer`. When a `schema` is set, prose is never accepted and the run ends in `StepsExhausted`.
+- The model answered in prose. After two prose replies in a row (three if it has not run any code yet), rlm-ig accepts the latest as the answer and records the note `accepted a prose reply as the answer`. When a `schema` is set, prose is never accepted and the run ends in `StepsExhausted`.
 - The model used another format, such as tool-call syntax or XML. The message tells it this does not work. A stronger or more instruction-following model fixes it.
 - The reply was cut off before the code block started. Look at `model.reply` in the trace, and check for `note: the model's output ran away and was cut off`.
 
@@ -188,7 +192,7 @@ The hints cover three causes:
 
 | Cause | Fix |
 | --- | --- |
-| The image is not pulled, or not published (`Unable to find image`, `pull access denied`, `manifest unknown`, `failed to resolve reference`) | `docker pull IMAGE`, or pick another image with `--sandbox docker:IMAGE`, for example `--sandbox docker:python:3.12-slim` |
+| The image is not pulled, or not published (`Unable to find image`, `pull access denied`, `manifest unknown`, `failed to resolve reference`) | `docker pull IMAGE`, or pick another image with `--sandbox docker:IMAGE`, for example `--sandbox docker:ghcr.io/ishaangupta-yb/rlm-ig-sandbox:edge` (built from `main`) or `--sandbox docker:python:3.12-slim` |
 | Docker is not running (`failed to connect to the docker API`, `Cannot connect to the Docker daemon`) | Start Docker Desktop or the docker service, then check that `docker info` works |
 | The image has no `python3` (`executable file not found`) | Use an image with Python 3, or set `sandbox.python` to the interpreter's path in the image |
 
@@ -206,7 +210,7 @@ A cell computed for longer than `cell_timeout` (default 120 s). Time spent waiti
 
 ### `NameError` after restoring a saved session
 
-Imports are not saved. A function restored from a session file that uses `re`, `json` or another module needs the import again. See [Sessions](sessions.md#what-is-not-saved).
+The variable could not be saved or restored: it was too large (over 50 MB), could not be pickled, or its name starts with an underscore. `session.skipped` lists such names with the reason, and the model is told. If it is `context`, pass the data again with `-f` or `context=`; the other variables stay. See [Sessions](sessions.md#what-is-not-saved).
 
 ### A tool returns an object and the cell fails with `AttributeError` or `ModuleNotFoundError`
 

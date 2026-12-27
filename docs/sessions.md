@@ -151,4 +151,11 @@ rlm "Which customers have more than three open tickets?" --session tickets
 
 `--session NAME` stores the session at `.rlm/sessions/NAME.json` under the current directory, and every invocation with the same name resumes it. If `NAME` contains a path separator or ends in `.json`, it is used as the path itself. With `-f` or piped data the `context` is replaced. Without it the session keeps its `context`.
 
+A very large input, such as a whole codebase over 50 MB, is not stored in the session file (see [What is not saved](#what-is-not-saved)). Give `-f` again with each follow-up. The variables built from it are still there.
+
+```bash
+rlm "Index the exported functions in a variable called funcs." -f . --session repo
+rlm "Using funcs and context, show the longest one." -f . --session repo
+```
+
 In a script, when you give no `-f` and stdin is not a terminal, `rlm` reads stdin. Redirect `< /dev/null` for follow-up tasks, otherwise the command waits for input.

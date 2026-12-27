@@ -19,7 +19,8 @@ This will be 0.2.0, the first published version.
 - Schema-validated answers, tools, MCP client, sessions.
 - The `rlm` command with `run`, `doctor`, `trace` and `demo`; JSONL traces
   with terminal and HTML viewers.
-- A step-by-step guide with worked examples on public log files.
+- A step-by-step guide with worked examples on public log files and on a large
+  codebase.
 - Helpers for large or tangled JSON in the REPL: `outline()` prints the merged
   structure of nested data and shows where the text is, `leaves()` lists every
   value with its path, and `dig()` follows a path. `grep()` searches dicts and

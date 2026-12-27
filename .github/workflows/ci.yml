@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, claude/beautiful-tesla-gvibco]
+    branches: [main]
   pull_request:
   workflow_call:
 

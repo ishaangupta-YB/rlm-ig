@@ -24,6 +24,7 @@ print(result.answer)
 - [Install](#install)
 - [First five minutes](#first-five-minutes)
 - [A real run on public data](#a-real-run-on-public-data)
+- [Codebases and piles of JSON](#codebases-and-piles-of-json)
 - [How a run works](#how-a-run-works)
 - [Backends](#backends)
 - [Python API](#python-api)
@@ -180,6 +181,24 @@ Output from a real run (Claude Code 2.1.325, Claude Haiku):
 
 All five counts match `grep "Failed password" OpenSSH_2k.log | grep -o 'from [0-9.]*' | sort | uniq -c | sort -rn`. The model counted with code instead of reading the 2,000 lines. More worked examples, each with its dataset, are in the [guide](https://github.com/ishaangupta-yb/rlm-ig/blob/main/GUIDE.md).
 
+## Codebases and piles of JSON
+
+Point `-f` at a folder, a repository or a `.zip`. The model gets it as a dict of path to text and never sees more than its code prints:
+
+```bash
+rlm "List every server action and the file it is in." -f my-nextjs-app
+rlm "Which workflows send email outside our domain without an approval step?" -f workflows.zip
+```
+
+The language does not matter, because the model searches text with `grep` and its own code. For JSON, `outline` shows the merged structure of thousands of records on one page, so the model can go straight to the fields it needs instead of reading brackets and quotes.
+
+What was tried, with DeepSeek Flash:
+
+- One question each on four public repositories: a JavaScript web framework, a Next.js shop, a TypeScript library and a Rust command-line tool. All four answers matched a separate check of the source, for $0.001 to $0.018 each.
+- 120 generated workflow exports, 9 million characters of minified, nested JSON that is mostly filler. Five runs of a two-part question were all exactly right, with 17,000 to 94,000 input tokens per run. The raw text would be roughly 2 million.
+
+These are small checks, not a benchmark. Questions that need an understanding of the whole architecture are harder than these.
+
 ## How a run works
 
 ```text
@@ -317,7 +336,7 @@ Project defaults live in `rlm.toml` (see [examples/rlm.toml](https://github.com/
 | `timeout` | none | Wall-clock seconds |
 | `cell_timeout` | 120 | Seconds one cell may compute (waiting on sub-calls is not counted) |
 
-`max_calls` is exact: a call is reserved before it is made. Cost and tokens are only known once a reply arrives, so the calls in flight at that moment (at most `max_parallel`) can take a run past `max_usd` or `max_tokens`. Queued calls never start once a limit is reached. Cost is whatever the backend reports. Claude Code reports a figure even under a subscription: that is the API-equivalent price, not a charge to you. Backends that report only tokens get an estimate when the model has an entry in the price table, and are otherwise limited by calls and tokens.
+`max_calls` is exact: a call is reserved before it is made. Cost and tokens are only known once a reply arrives, so the calls in flight at that moment (at most `max_parallel`) and the final wrap-up call can take a run past `max_usd` or `max_tokens`. In a live check with a tiny cap of $0.01, a wide `ask_map` ended at $0.02. Queued calls never start once a limit is reached. Cost is whatever the backend reports. Claude Code reports a figure even under a subscription: that is the API-equivalent price, not a charge to you. Backends that report only tokens get an estimate when the model has an entry in the price table, and are otherwise limited by calls and tokens.
 
 ## What to expect
 
@@ -403,13 +422,12 @@ RLM_MODEL=claude-code:haiku python examples/05_session.py
 
 Stated plainly, so you know what has and has not been proven:
 
-- Developed and tested on Linux with Python 3.11 and 3.13. macOS should behave the same. Native Windows is untested; use WSL.
-- **Claude Code** was tested live, extensively (Claude Code 2.1.x).
-- **opencode** was tested by driving the real binary (1.19.x) in both server and run modes against a local model endpoint. Against opencode's hosted free models the development environment only got as far as their rate limit ("Free usage limit reached"), which rlm-ig reported correctly within seconds; a full run on a hosted provider through opencode has not been done.
-- The **Anthropic** and **OpenAI-compatible** backends were tested against local servers that implement the wire formats, not against the live services.
-- The **MCP client** was tested against conformance fakes for both transports, not against third-party servers.
-- The Docker sandbox was run with Docker 29 and the `python:3.8-slim`, `python:3.9-slim`, `python:3.12-slim` and rlm-ig sandbox images. `--sandbox podman` uses the same flags but has not been tried, nor have other runtimes.
-- The container images were built and run with Docker 29 on Linux amd64. The arm64 images are built by CI under emulation and have not been run on arm64 hardware. The `docker run` lines above were checked against local stand-in API servers, not live services.
+- CI runs the test suite on Linux x86_64 (Python 3.11 to 3.13), Linux arm64, macOS and Windows (3.13). Windows has gaps: a cell past its time limit cannot be interrupted, so its worker is restarted and loses its variables, and there is no memory limit. No live model was tried there, so WSL is still the safer choice.
+- Live runs, each on one small task (count and rank entries in a 0.9 MB log, checked against the exact answer): **Claude Code** with Haiku, **opencode** with a hosted model, and the **OpenAI-compatible** backend with DeepSeek Flash and three free OpenRouter models. That shows the connections work, not how good every model is. Some free endpoints were rate limited or down when tried.
+- The **Anthropic** backend was run live against OpenRouter's Anthropic-format endpoint, not against Anthropic's own API.
+- The **MCP client** was run against two reference servers, `server-everything` (stdio and HTTP) and `server-filesystem` (stdio).
+- The Docker sandbox was run on x86_64 and arm64, and the Podman one with Podman 4.3 and 5.4. Rootless Podman can silently ignore the memory and process limits; see [Security](docs/security.md).
+- Models that prefer native tool calls (DeepSeek does this now and then) sometimes write one out instead of code. rlm-ig notices, explains and asks again, which costs a turn.
 - In the app image, the model's code shares the container's network with `rlm`. Use `--sandbox docker` on the host when it must have no network.
 - A sub-agent cannot see its parent's variables. Everything it needs has to be passed in the call.
 - Sessions save picklable variables and REPL-defined functions. Open files, locks, generators and the like are skipped and reported.

@@ -78,7 +78,7 @@ class ClaudeCode(Model):
         self.parallel = int(settings.get("parallel", self.parallel))
         #: filled from the CLI's init event: served model, auth source, version
         self.info: dict[str, Any] = {}
-        self._asked: str | None = None  # system prompt of the latest one-shot call
+        self._asked: tuple[str, Any] | None = None  # system prompt and event loop of the latest one-shot call
         self._spare: _ClaudeChat | None = None  # a started process with that prompt
         self._chores: set[asyncio.Task] = set()
 
@@ -87,8 +87,11 @@ class ClaudeCode(Model):
 
         Starting and stopping the CLI takes about as long as a short answer.
         So the process is shut down in the background, and once a system
-        prompt repeats, one process is kept started for the next question.
+        prompt repeats, one process is kept started for the next question,
+        until :meth:`close`. Not across event loops: one that ends while a
+        process is starting hangs on Python 3.11 and 3.12.
         """
+        asking = (system, asyncio.get_running_loop())
         chat, self._spare = self._spare, None
         if chat is not None and chat.loop is not asyncio.get_running_loop():
             chat = None  # left by an event loop that has ended, which also stopped its process
@@ -100,10 +103,10 @@ class ClaudeCode(Model):
             return await chat.send(prompt)
         finally:
             self._later(chat.close())
-            if self._asked == system and self._spare is None:
+            if self._asked == asking and self._spare is None:
                 self._spare = _ClaudeChat(self, system)
                 self._later(self._spare.warm())
-            self._asked = system
+            self._asked = asking
 
     def _later(self, work: Coroutine[Any, Any, None]) -> None:
         task = asyncio.ensure_future(work)
@@ -219,6 +222,14 @@ class _ClaudeChat(Chat):
                 self._stderr = (self._stderr + chunk)[-4000:]
 
     async def _stop(self, *, graceful: bool) -> None:
+        try:
+            await self._stop_process(graceful=graceful)
+        finally:
+            if self._dir is not None:
+                shutil.rmtree(self._dir, ignore_errors=True)
+                self._dir = None
+
+    async def _stop_process(self, *, graceful: bool) -> None:
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -241,9 +252,6 @@ class _ClaudeChat(Chat):
             with contextlib.suppress(BaseException):
                 await self._stderr_task
             self._stderr_task = None
-        if self._dir is not None:
-            shutil.rmtree(self._dir, ignore_errors=True)
-            self._dir = None
 
     async def close(self) -> None:
         async with self._starting:

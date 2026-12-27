@@ -177,8 +177,9 @@ def test_full_run_through_the_cli_backend(fake, cfg):
 
 def test_no_cli_processes_are_left_behind(fake, cfg):
     def running() -> int:
-        listing = subprocess.run(["ps", "-ewwo", "args"], capture_output=True, text=True).stdout
-        return sum(FAKE in line.split()[:2] for line in listing.splitlines())
+        # Only children of this process: other test runs on the machine have theirs.
+        listing = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
+        return sum(line.split()[0] == str(os.getpid()) and FAKE in line.split()[1:3] for line in listing.splitlines())
 
     make, _ = fake
     model = make([block("submit(1)")])

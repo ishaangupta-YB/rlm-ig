@@ -77,6 +77,7 @@ def test_path_may_be_given_as_a_string(tmp_path):
 
 def test_user_home_is_expanded(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the same on Windows
     (tmp_path / "a.txt").write_text("from home")
     assert load("~/a.txt") == "from home"
 

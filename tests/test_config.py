@@ -70,6 +70,7 @@ def test_user_config_path_follows_xdg_config_home(tmp_path):
 def test_user_config_path_falls_back_to_home_dot_config(tmp_path, monkeypatch):
     monkeypatch.delenv("XDG_CONFIG_HOME")
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "home"))  # the same on Windows
     assert user_config_path() == tmp_path / "home" / ".config" / "rlm-ig" / "config.toml"
 
 
@@ -378,7 +379,7 @@ def test_blank_sandbox_variables_are_ignored(monkeypatch):
 def test_rlm_session_dir(monkeypatch, tmp_path):
     from rlm_ig.config import session_dir
 
-    assert str(session_dir()) == ".rlm/sessions"
+    assert session_dir().as_posix() == ".rlm/sessions"
     monkeypatch.setenv("RLM_SESSION_DIR", str(tmp_path / "s"))
     assert session_dir() == tmp_path / "s"
 

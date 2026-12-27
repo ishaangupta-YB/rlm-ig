@@ -403,8 +403,10 @@ class Sandbox:
             except BaseException:
                 # Cancelled, most likely. Stop the cell too, or it would go on
                 # computing, or wait for ever on a call nobody serves any more.
+                # A cell that cannot be interrupted but is waiting on a call ends
+                # by itself once that call is refused, see `_settle`.
                 self._unfinished = cell_id
-                if self.alive and not self._interrupt():
+                if self.alive and not self._interrupt() and not self._unanswered:
                     self._kill(self._proc)  # type: ignore[arg-type]
                 raise
             finally:

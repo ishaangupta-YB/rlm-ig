@@ -51,6 +51,8 @@ def make(cfg):
 
 def worker_count() -> int:
     """Workers of this process. Other runs on the machine have theirs."""
+    if os.name != "posix":
+        pytest.skip("needs ps")
     out = subprocess.run(["ps", "-ewwo", "ppid,args"], capture_output=True, text=True).stdout
     return sum("rlm-worker" in line and line.split()[0] == str(os.getpid()) for line in out.splitlines()[1:])
 
@@ -601,6 +603,19 @@ def _hanging(turn):
 def test_a_cancelled_task_leaves_the_session_usable(cfg, tmp_path):
     async def go():
         async with rlm.Session(model=Scripted(_hanging), config=cfg, path=tmp_path / "s.json") as session:
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(session.arun("first"), 1)
+            return await asyncio.wait_for(session.arun("second"), 15)
+
+    assert run_async(go()).answer == 5
+
+
+@posix_only
+def test_a_cancelled_task_keeps_its_variables_behind_a_launcher(cfg):
+    # Like Docker: signals sent to the launcher do not reach the worker.
+    async def go():
+        config = cfg.replace(sandbox={"launcher": ["/usr/bin/env"]})
+        async with rlm.Session(model=Scripted(_hanging), config=config) as session:
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(session.arun("first"), 1)
             return await asyncio.wait_for(session.arun("second"), 15)

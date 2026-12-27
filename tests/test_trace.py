@@ -204,6 +204,7 @@ def test_new_trace_paths_do_not_collide_within_a_second(tmp_path):
 
 def test_new_trace_path_expands_the_home_directory(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))  # the same on Windows
     assert new_trace_path("~/traces", "t").parent == tmp_path / "traces"
 
 

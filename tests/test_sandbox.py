@@ -762,6 +762,15 @@ def test_outline_folds_records_and_marks_optional_fields():
     assert "k: int" in out and "sample" not in out
 
 
+def test_outline_counts_categories_and_goes_as_deep_as_fits():
+    row = {"kind": "llm", "a": {"b": {"c": {"d": {"e": {"f": {"g": "deep"}}}}}}}
+    context = {"rows": [row] * 30 + [{**row, "kind": "http"}] * 10}
+    out = cell("outline()", context)
+    assert "one of 'llm' x30, 'http' x10" in out and "deep" in out and "not shown" not in out
+    out = cell("outline(depth=3)", context)
+    assert "'llm' x30" in out and "deep" not in out.replace("deeper", "") and "deeper levels not shown" in out
+
+
 def test_outline_of_huge_data_reaches_every_part_and_estimates_sizes():
     code = (
         "rows = [{'role': 'a', 'text': 'x' * 10} if i % 2 else {'role': 'b', 'n': 1} for i in range(300_000)]\n"
@@ -932,7 +941,8 @@ def test_a_memory_limit_that_cannot_be_set_is_reported():
     async def body(sb):
         return sb.problems
 
-    assert session(body, options=SandboxOptions(memory_mb=4000)) == []
+    if sys.platform == "linux":  # macOS and Windows have no such limit
+        assert session(body, options=SandboxOptions(memory_mb=4000)) == []
     # more than the system can count: setrlimit refuses it, as a missing module would
     problems = session(body, options=SandboxOptions(memory_mb=10**15))
     assert len(problems) == 1 and "memory limit" in problems[0] and "not in force" in problems[0]

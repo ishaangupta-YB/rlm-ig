@@ -60,7 +60,7 @@ def make_config(tmp_path):
 
     def _make(body: str = ECHO, *, extra: str = "", model: str | None = "fake:m") -> str:
         script = tmp_path / "fake_model.py"
-        script.write_text(PRELUDE + textwrap.dedent(body))
+        script.write_text(PRELUDE + textwrap.dedent(body), encoding="utf-8")
         lines = []
         if model:
             lines.append(f"model = {json.dumps(model)}")
@@ -456,7 +456,8 @@ def test_an_os_error_is_reported_without_a_traceback(capsys, make_config, tmp_pa
         capsys, "remember it", "--config", make_config(SESSION_PROGRAM), "--session", "blocker/s.json"
     )
     assert code == 1 and "Traceback" not in err
-    assert err.splitlines()[-1] == "rlm: [Errno 17] File exists: 'blocker'"
+    last = err.splitlines()[-1]
+    assert last.startswith("rlm: [") and "exists: 'blocker'" in last
 
 
 def test_run_sandbox_flag_reaches_the_config(capsys, config, monkeypatch):

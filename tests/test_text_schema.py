@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from typing import Any, Literal, Optional, TypedDict
 
 import pytest
@@ -273,8 +274,15 @@ def test_parse_json_reply_prefers_the_final_matching_value():
     drafts = '```json\n{"count": 1}\n```\nCorrected:\n```json\n{"count": 2}\n```'
     assert parse_json_reply(drafts, schema) == {"count": 2}
     assert parse_json_reply('{"count": 5} (see [1])') == {"count": 5}
-    with pytest.raises(ValueError):
-        parse_json_reply("[" * 100_000)
+
+
+def test_unclosed_brackets_do_not_stall_the_parser():
+    started = time.monotonic()
+    for reply in ("[" * 100_000, '{"a":' * 16_000):
+        with pytest.raises(ValueError):
+            parse_json_reply(reply)
+    assert time.monotonic() - started < 10  # took minutes when every bracket was tried
+    assert parse_json_reply("[ " * 30 + 'so the answer is {"count": 7}') == {"count": 7}
 
 
 def test_validator_follows_json_rules_where_python_differs():

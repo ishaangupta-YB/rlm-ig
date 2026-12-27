@@ -87,6 +87,8 @@ Schemas and answers:
 
 - Schemas with definitions nested inside containers work, such as
   `list[Model]` where the model has models of its own.
+- A reply with thousands of brackets that are never closed no longer freezes the
+  run while it is searched for JSON (25 seconds on Python 3.13, minutes on 3.14).
 - A schema that is itself invalid is rejected before any model call.
 - When a reply holds several JSON values, the last one that fits the schema is
   used, and `<think>` blocks are ignored.

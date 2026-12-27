@@ -497,12 +497,19 @@ def parse_json_reply(text: str, schema: dict | None = None) -> Any:
             found.append((len(match.group(1)), json.loads(match.group(1).strip())))
     if not any(not validate(value, schema) for _, value in found):
         decoder = json.JSONDecoder()
-        position = 0
-        while match := re.compile(r"[\[{]").search(text, position):
+        position = wasted = 0
+        # Every bracket that is never closed makes the decoder read on in vain, so there is a limit to that.
+        while wasted < 2_000_000 and (match := re.compile(r"[\[{]").search(text, position)):
             position = match.end()
-            with contextlib.suppress(ValueError, RecursionError):
+            try:
                 value, position = decoder.raw_decode(text, match.start())
                 found.append((position - match.start(), value))
+            except json.JSONDecodeError as exc:
+                wasted += exc.pos - match.start()
+            except RecursionError:
+                wasted += 50_000
+            except ValueError:  # a number with too many digits
+                pass
     if not found:
         raise ValueError("no JSON value found in the reply")
     if schema:

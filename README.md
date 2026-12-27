@@ -422,7 +422,7 @@ RLM_MODEL=claude-code:haiku python examples/05_session.py
 
 Stated plainly, so you know what has and has not been proven:
 
-- CI runs the test suite on Linux x86_64 (Python 3.11 to 3.13), Linux arm64, macOS and Windows (3.13). Windows has gaps: a cell past its time limit cannot be interrupted, so its worker is restarted and loses its variables, and there is no memory limit. No live model was tried there, so WSL is still the safer choice.
+- CI runs the test suite on Linux x86_64 (Python 3.11 to 3.15), Linux arm64, macOS and Windows (3.13). Windows has gaps: a cell past its time limit cannot be interrupted, so its worker is restarted and loses its variables, and there is no memory limit. No live model was tried there, so WSL is still the safer choice.
 - Live runs, each on one small task (count and rank entries in a 0.9 MB log, checked against the exact answer): **Claude Code** with Haiku, **opencode** with a hosted model, and the **OpenAI-compatible** backend with DeepSeek Flash and three free OpenRouter models. That shows the connections work, not how good every model is. Some free endpoints were rate limited or down when tried.
 - The **Anthropic** backend was run live against OpenRouter's Anthropic-format endpoint, not against Anthropic's own API.
 - The **MCP client** was run against two reference servers, `server-everything` (stdio and HTTP) and `server-filesystem` (stdio).

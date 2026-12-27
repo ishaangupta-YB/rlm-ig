@@ -193,12 +193,26 @@ def test_ask_refuses_oversized_input(solve, cfg):
     assert "chunk()" in model.turns[1].last and "5,0" in model.turns[1].last
 
 
+class Overlap(Scripted):
+    """Counts how many single questions are being answered at the same time."""
+
+    now = most = 0
+
+    async def complete(self, system, prompt):
+        self.now += 1
+        self.most = max(self.most, self.now)
+        try:
+            return await super().complete(system, prompt)
+        finally:
+            self.now -= 1
+
+
 def test_ask_map_runs_in_parallel_and_keeps_order(solve):
     script = [block("parts = chunk(context, 10)\nsubmit(ask_map('Upper-case this.', parts))")]
-    model = Scripted(script, asks=lambda p: data_of(p).upper(), delay=0.1)
+    model = Overlap(script, asks=lambda p: data_of(p).upper(), delay=0.3)
     result = solve(model, context="aaaaaaaaaabbbbbbbbbbccccccccccdddddddddd")
     assert result.answer == ["AAAAAAAAAA", "BBBBBBBBBB", "CCCCCCCCCC", "DDDDDDDDDD"]
-    assert result.seconds < 0.1 * 4 + 0.15  # one root turn, then four asks at once
+    assert model.most == 4
 
 
 def test_ask_map_isolates_failures(solve):

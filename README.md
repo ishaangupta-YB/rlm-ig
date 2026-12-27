@@ -427,6 +427,7 @@ Stated plainly, so you know what has and has not been proven:
 - The **Anthropic** backend was run live against OpenRouter's Anthropic-format endpoint, not against Anthropic's own API.
 - The **MCP client** was run against two reference servers, `server-everything` (stdio and HTTP) and `server-filesystem` (stdio).
 - The Docker sandbox was run on x86_64 and arm64, and the Podman one with Podman 4.3 and 5.4. Rootless Podman can silently ignore the memory and process limits; see [Security](docs/security.md).
+- **When the data fits the model's context, a plain call can be the better choice.** On 22 questions from the OOLONG-synth benchmark, each over about 32,000 tokens of text, DeepSeek Flash asked directly got 20 exactly right and rlm-ig got 19, at about 1.7 times the cost. Exact counts over many judged items were the weakest spot. rlm-ig is for data that does not fit, or that code can filter.
 - Models that prefer native tool calls (DeepSeek does this now and then) sometimes write one out instead of code. rlm-ig notices, explains and asks again, which costs a turn.
 - In the app image, the model's code shares the container's network with `rlm`. Use `--sandbox docker` on the host when it must have no network.
 - A sub-agent cannot see its parent's variables. Everything it needs has to be passed in the call.

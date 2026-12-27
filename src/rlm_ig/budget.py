@@ -104,7 +104,7 @@ class Ledger:
         if lim.max_calls is not None and use.calls >= lim.max_calls:
             return f"call limit reached ({use.calls} of {lim.max_calls} model calls)"
         if lim.max_usd is not None and use.cost_usd is not None and use.cost_usd >= lim.max_usd:
-            return f"cost limit reached (${use.cost_usd:.4f} of ${lim.max_usd:.2f})"
+            return f"cost limit reached (${use.cost_usd:.4f} of ${lim.max_usd:.{2 if lim.max_usd >= 0.01 else 4}f})"
         if lim.max_tokens is not None and use.total_tokens >= lim.max_tokens:
             return f"token limit reached ({use.total_tokens:,} of {lim.max_tokens:,})"
         if lim.timeout is not None and self.elapsed >= lim.timeout:

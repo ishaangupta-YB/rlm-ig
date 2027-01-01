@@ -66,7 +66,7 @@ CMD ["--help"]
 # Installed with npm at a pinned version. npm checks the package integrity
 # against the registry. The package ships a native binary, which is all the
 # final image keeps: Claude Code does not need Node.js at run time.
-FROM node:22-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee AS claude-code
+FROM node:26-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS claude-code
 ARG CLAUDE_CODE_VERSION=2.1.315
 RUN npm install --global --no-fund --no-audit "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
  && cp "$(npm root --global)/@anthropic-ai/claude-code/bin/claude.exe" /claude \
